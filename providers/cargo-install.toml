@@ -1,0 +1,8 @@
+name = "cargo-install"
+kind = "global_package"
+risk_level = "low"
+match_commands = ["cargo install"]
+ephemeral_env = { CARGO_INSTALL_ROOT = "{prefix}/cargo" }
+snapshot_cmd = "cargo install --list"
+snapshot_format = "cargo_list"
+uninstall_cmd = "cargo uninstall {target}"

@@ -1,0 +1,8 @@
+name = "brew"
+kind = "global_package"
+risk_level = "medium"
+match_commands = ["brew install", "brew tap", "brew reinstall"]
+snapshot_cmd = "brew leaves"
+snapshot_format = "lines"
+uninstall_cmd = "brew uninstall {target}"
+reverse_dep_cmd = "brew uses --installed {target}"

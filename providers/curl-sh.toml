@@ -1,0 +1,10 @@
+name = "curl-sh"
+kind = "fs_entry"
+risk_level = "high"
+match_commands = ["curl|sh", "curl|bash", "wget|sh", "wget|bash", "make install"]
+watchlist_paths = [
+    "~/.local/bin",
+    "/usr/local/bin",
+    "/opt/homebrew/bin",
+]
+track_shell_rc = true

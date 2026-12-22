@@ -24,14 +24,15 @@ fn zeroside_bin() -> &'static str {
 /// environment variables from `/bin/sleep`.
 fn non_sip_sleeper_bin() -> &'static Path {
     static SLEEPER: OnceLock<PathBuf> = OnceLock::new();
-    SLEEPER.get_or_init(|| {
-        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("zeroside-e2e-helpers");
-        fs::create_dir_all(&dir).expect("create e2e helper dir");
-        let src = dir.join("e2e_sleeper.rs");
-        let bin = dir.join("e2e_sleeper");
-        fs::write(
-            &src,
-            r#"use std::{env, fs, path::PathBuf, thread, time::Duration};
+    SLEEPER
+        .get_or_init(|| {
+            let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("zeroside-e2e-helpers");
+            fs::create_dir_all(&dir).expect("create e2e helper dir");
+            let src = dir.join("e2e_sleeper.rs");
+            let bin = dir.join("e2e_sleeper");
+            fs::write(
+                &src,
+                r#"use std::{env, fs, path::PathBuf, thread, time::Duration};
 
 fn main() {
     let mut args = env::args_os().skip(1);
@@ -48,28 +49,28 @@ fn main() {
     thread::sleep(Duration::from_secs(120));
 }
 "#,
-        )
-        .expect("write sleeper source");
+            )
+            .expect("write sleeper source");
 
-        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-        let out = Command::new(rustc)
-            .args([
-                "--edition",
-                "2021",
-                src.to_str().expect("utf8 src path"),
-                "-o",
-                bin.to_str().expect("utf8 bin path"),
-            ])
-            .output()
-            .expect("invoke rustc for e2e sleeper");
-        assert!(
-            out.status.success(),
-            "failed to compile e2e sleeper: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        bin
-    })
-    .as_path()
+            let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+            let out = Command::new(rustc)
+                .args([
+                    "--edition",
+                    "2021",
+                    src.to_str().expect("utf8 src path"),
+                    "-o",
+                    bin.to_str().expect("utf8 bin path"),
+                ])
+                .output()
+                .expect("invoke rustc for e2e sleeper");
+            assert!(
+                out.status.success(),
+                "failed to compile e2e sleeper: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            bin
+        })
+        .as_path()
 }
 
 struct ChildGuard(Option<Child>);
@@ -143,12 +144,7 @@ fn write_executable_shim(dir: &Path, name: &str, script: &str) -> PathBuf {
     path
 }
 
-fn run_cli(
-    args: &[&str],
-    cwd: &Path,
-    envs: &[(&str, &OsStr)],
-    stdin_data: Option<&str>,
-) -> Output {
+fn run_cli(args: &[&str], cwd: &Path, envs: &[(&str, &OsStr)], stdin_data: Option<&str>) -> Output {
     let mut cmd = Command::new(zeroside_bin());
     cmd.args(args)
         .current_dir(cwd)
@@ -167,9 +163,7 @@ fn run_cli(
     if let Some(input) = stdin_data
         && let Some(mut stdin) = child.stdin.take()
     {
-        stdin
-            .write_all(input.as_bytes())
-            .expect("write hook stdin");
+        stdin.write_all(input.as_bytes()).expect("write hook stdin");
     }
     child.wait_with_output().expect("wait for zeroside binary")
 }
@@ -290,7 +284,10 @@ impl Drop for MockDockerServer {
     }
 }
 
-fn handle_mock_docker_conn(stream: std::os::unix::net::UnixStream, state: Arc<Mutex<MockDockerState>>) {
+fn handle_mock_docker_conn(
+    stream: std::os::unix::net::UnixStream,
+    state: Arc<Mutex<MockDockerState>>,
+) {
     let mut writer = match stream.try_clone() {
         Ok(w) => w,
         Err(_) => return,
@@ -370,7 +367,11 @@ fn handle_mock_docker_conn(stream: std::os::unix::net::UnixStream, state: Arc<Mu
                         })
                     })
                     .collect();
-                ("200 OK", "application/json", serde_json::to_string(&payload).unwrap())
+                (
+                    "200 OK",
+                    "application/json",
+                    serde_json::to_string(&payload).unwrap(),
+                )
             }
             ("GET", "/volumes") => (
                 "200 OK",
@@ -432,7 +433,12 @@ fn strip_docker_api_version(path: &str) -> &str {
     path
 }
 
-fn hook_stdin(session_id: &str, tool_use_id: Option<&str>, cwd: &Path, command: Option<&str>) -> String {
+fn hook_stdin(
+    session_id: &str,
+    tool_use_id: Option<&str>,
+    cwd: &Path,
+    command: Option<&str>,
+) -> String {
     let mut obj = serde_json::json!({
         "session_id": session_id,
         "cwd": cwd,
@@ -479,8 +485,14 @@ fn e2e_cli_help_and_readme_usability() {
     }
 
     let subcommands: &[(&str, &[&str])] = &[
-        ("scan", &["--repo", "--provider", "--local-only", "--no-save"]),
-        ("clean", &["--apply", "--yes", "--include-review", "--force", "--repo"]),
+        (
+            "scan",
+            &["--repo", "--provider", "--local-only", "--no-save"],
+        ),
+        (
+            "clean",
+            &["--apply", "--yes", "--include-review", "--force", "--repo"],
+        ),
         ("wrap", &["--agent", "--no-ephemeral-prefix"]),
         ("hook", &["<AGENT>", "<EVENT>"]),
         ("init", &["--check", "--agent"]),
@@ -648,7 +660,10 @@ fi
         .trim()
         .parse()
         .expect("parse orphan pid");
-    assert!(is_pid_alive(orphan_pid), "orphan pid {orphan_pid} should be alive before clean");
+    assert!(
+        is_pid_alive(orphan_pid),
+        "orphan pid {orphan_pid} should be alive before clean"
+    );
 
     // Read the ended session ID from `gc_roots` via `zeroside` or pass a known session label for Docker.
     // Note: DockerProvider treats any `com.zeroside.session` container whose session is NOT active as orphan.
@@ -698,18 +713,30 @@ fi
     );
     let clean_stderr = String::from_utf8_lossy(&clean_out.stderr).into_owned();
     let clean_json_raw = assert_success(&clean_out, "zeroside clean (R1)");
-    let receipts: Vec<Value> = serde_json::from_str(&clean_json_raw).expect("parse R1 clean receipts JSON");
+    let receipts: Vec<Value> =
+        serde_json::from_str(&clean_json_raw).expect("parse R1 clean receipts JSON");
     assert!(
-        receipts.iter().any(|r| r["action"] == "kill" && r["status"] == "success"),
+        receipts
+            .iter()
+            .any(|r| r["action"] == "kill" && r["status"] == "success"),
         "expected successful kill receipt in {receipts:?}\nstderr:\n{clean_stderr}"
     );
     assert!(
-        receipts.iter().any(|r| r["action"] == "vm_stop" && r["status"] == "success"),
+        receipts
+            .iter()
+            .any(|r| r["action"] == "vm_stop" && r["status"] == "success"),
         "expected successful vm_stop receipt in {receipts:?}\nstderr:\n{clean_stderr}"
     );
-    let docker_reqs = mock_docker.state.lock().expect("docker state lock").requests.clone();
+    let docker_reqs = mock_docker
+        .state
+        .lock()
+        .expect("docker state lock")
+        .requests
+        .clone();
     assert!(
-        receipts.iter().any(|r| r["action"] == "docker_down" && r["status"] == "success"),
+        receipts
+            .iter()
+            .any(|r| r["action"] == "docker_down" && r["status"] == "success"),
         "expected successful docker_down receipt in {receipts:?}\ndocker_host={docker_host}\ndocker_requests={docker_reqs:?}\nstderr:\n{clean_stderr}"
     );
 
@@ -725,7 +752,10 @@ fi
         "mock VM backing process {vm_pid} should have exited after limactl stop"
     );
     let stop_log = fs::read_to_string(&vm_stop_log).expect("read vm stop log");
-    assert!(stop_log.contains("agent-lima"), "expected limactl stop agent-lima, got: {stop_log}");
+    assert!(
+        stop_log.contains("agent-lima"),
+        "expected limactl stop agent-lima, got: {stop_log}"
+    );
 
     {
         let docker_state = mock_docker.state.lock().expect("docker state lock");
@@ -772,7 +802,14 @@ fn e2e_r2_ephemeral_dependencies_across_three_channels_promote_and_undo() {
     let cwd = tmp.path().join("project");
     let local_bin = fake_home.join(".local/bin");
     let global_npm_root = fake_home.join(".npm-global");
-    for d in [&fake_home, &state_dir, &bin_dir, &cwd, &local_bin, &global_npm_root] {
+    for d in [
+        &fake_home,
+        &state_dir,
+        &bin_dir,
+        &cwd,
+        &local_bin,
+        &global_npm_root,
+    ] {
         fs::create_dir_all(d).expect("create r2 subdir");
     }
 
@@ -890,7 +927,13 @@ esac
     let mut session_start_envs = envs.clone();
     session_start_envs.push(("CLAUDE_ENV_FILE", claude_env_file.as_os_str()));
     let ss_out = run_cli(
-        &["--state-dir", &state_str, "hook", "claude-code", "session-start"],
+        &[
+            "--state-dir",
+            &state_str,
+            "hook",
+            "claude-code",
+            "session-start",
+        ],
         &cwd,
         &session_start_envs,
         Some(&hook_stdin("r2-hook-sess", None, &cwd, None)),
@@ -906,10 +949,21 @@ esac
     let curl_cmd = "curl -fsSL https://example.com/install.sh | sh";
     assert_success(
         &run_cli(
-            &["--state-dir", &state_str, "hook", "claude-code", "pre-tool-use"],
+            &[
+                "--state-dir",
+                &state_str,
+                "hook",
+                "claude-code",
+                "pre-tool-use",
+            ],
             &cwd,
             &envs,
-            Some(&hook_stdin("r2-hook-sess", Some("t_curl"), &cwd, Some(curl_cmd))),
+            Some(&hook_stdin(
+                "r2-hook-sess",
+                Some("t_curl"),
+                &cwd,
+                Some(curl_cmd),
+            )),
         ),
         "hook pre-tool-use curl|sh",
     );
@@ -919,23 +973,48 @@ esac
     fs::write(&zshrc, format!("{original_zshrc}{appended_block}")).expect("append to .zshrc");
     assert_success(
         &run_cli(
-            &["--state-dir", &state_str, "hook", "claude-code", "post-tool-use"],
+            &[
+                "--state-dir",
+                &state_str,
+                "hook",
+                "claude-code",
+                "post-tool-use",
+            ],
             &cwd,
             &envs,
-            Some(&hook_stdin("r2-hook-sess", Some("t_curl"), &cwd, Some(curl_cmd))),
+            Some(&hook_stdin(
+                "r2-hook-sess",
+                Some("t_curl"),
+                &cwd,
+                Some(curl_cmd),
+            )),
         ),
         "hook post-tool-use curl|sh",
     );
 
     // Channel 2: `brew install ephemeral-jq` and `brew install ephemeral-pinned`
-    for (tuid, pkg) in [("t_brew_1", "ephemeral-jq"), ("t_brew_2", "ephemeral-pinned")] {
+    for (tuid, pkg) in [
+        ("t_brew_1", "ephemeral-jq"),
+        ("t_brew_2", "ephemeral-pinned"),
+    ] {
         let brew_cmd = format!("brew install {pkg}");
         assert_success(
             &run_cli(
-                &["--state-dir", &state_str, "hook", "claude-code", "pre-tool-use"],
+                &[
+                    "--state-dir",
+                    &state_str,
+                    "hook",
+                    "claude-code",
+                    "pre-tool-use",
+                ],
                 &cwd,
                 &envs,
-                Some(&hook_stdin("r2-hook-sess", Some(tuid), &cwd, Some(&brew_cmd))),
+                Some(&hook_stdin(
+                    "r2-hook-sess",
+                    Some(tuid),
+                    &cwd,
+                    Some(&brew_cmd),
+                )),
             ),
             "hook pre-tool-use brew",
         );
@@ -946,10 +1025,21 @@ esac
         assert!(shim_out.status.success());
         assert_success(
             &run_cli(
-                &["--state-dir", &state_str, "hook", "claude-code", "post-tool-use"],
+                &[
+                    "--state-dir",
+                    &state_str,
+                    "hook",
+                    "claude-code",
+                    "post-tool-use",
+                ],
                 &cwd,
                 &envs,
-                Some(&hook_stdin("r2-hook-sess", Some(tuid), &cwd, Some(&brew_cmd))),
+                Some(&hook_stdin(
+                    "r2-hook-sess",
+                    Some(tuid),
+                    &cwd,
+                    Some(&brew_cmd),
+                )),
             ),
             "hook post-tool-use brew",
         );
@@ -957,7 +1047,13 @@ esac
 
     assert_success(
         &run_cli(
-            &["--state-dir", &state_str, "hook", "claude-code", "session-end"],
+            &[
+                "--state-dir",
+                &state_str,
+                "hook",
+                "claude-code",
+                "session-end",
+            ],
             &cwd,
             &envs,
             Some(&hook_stdin("r2-hook-sess", None, &cwd, None)),
@@ -969,10 +1065,21 @@ esac
     let npm_cmd = "npm install -g ephemeral-mcp";
     assert_success(
         &run_cli(
-            &["--state-dir", &state_str, "hook", "claude-code", "pre-tool-use"],
+            &[
+                "--state-dir",
+                &state_str,
+                "hook",
+                "claude-code",
+                "pre-tool-use",
+            ],
             &cwd,
             &envs,
-            Some(&hook_stdin("r2-npm-sess", Some("t_npm"), &cwd, Some(npm_cmd))),
+            Some(&hook_stdin(
+                "r2-npm-sess",
+                Some("t_npm"),
+                &cwd,
+                Some(npm_cmd),
+            )),
         ),
         "hook pre-tool-use npm",
     );
@@ -984,16 +1091,33 @@ esac
     assert!(npm_install_out.status.success());
     assert_success(
         &run_cli(
-            &["--state-dir", &state_str, "hook", "claude-code", "post-tool-use"],
+            &[
+                "--state-dir",
+                &state_str,
+                "hook",
+                "claude-code",
+                "post-tool-use",
+            ],
             &cwd,
             &envs,
-            Some(&hook_stdin("r2-npm-sess", Some("t_npm"), &cwd, Some(npm_cmd))),
+            Some(&hook_stdin(
+                "r2-npm-sess",
+                Some("t_npm"),
+                &cwd,
+                Some(npm_cmd),
+            )),
         ),
         "hook post-tool-use npm",
     );
     assert_success(
         &run_cli(
-            &["--state-dir", &state_str, "hook", "claude-code", "session-end"],
+            &[
+                "--state-dir",
+                &state_str,
+                "hook",
+                "claude-code",
+                "session-end",
+            ],
             &cwd,
             &envs,
             Some(&hook_stdin("r2-npm-sess", None, &cwd, None)),
@@ -1027,7 +1151,12 @@ esac
 
     // --- Verify `zeroside scan --json` lists all ephemeral targets and NONE of the pre-existing items ---
     let scan_raw = assert_success(
-        &run_cli(&["--state-dir", &state_str, "scan", "--json"], &cwd, &envs, None),
+        &run_cli(
+            &["--state-dir", &state_str, "scan", "--json"],
+            &cwd,
+            &envs,
+            None,
+        ),
         "zeroside scan --json (R2)",
     );
     let scanned: Vec<Value> = serde_json::from_str(&scan_raw).expect("parse R2 scan JSON");
@@ -1041,7 +1170,9 @@ esac
         "missing ephemeral-cli in scan: {target_keys:?}"
     );
     assert!(
-        target_keys.iter().any(|k| k.starts_with("rc_hunk:") && k.contains(".zshrc")),
+        target_keys
+            .iter()
+            .any(|k| k.starts_with("rc_hunk:") && k.contains(".zshrc")),
         "missing .zshrc rc_hunk in scan: {target_keys:?}"
     );
     assert!(
@@ -1072,7 +1203,12 @@ esac
     // --- Promote `brew:ephemeral-pinned` so it survives `clean` ---
     assert_success(
         &run_cli(
-            &["--state-dir", &state_str, "promote", "brew:ephemeral-pinned"],
+            &[
+                "--state-dir",
+                &state_str,
+                "promote",
+                "brew:ephemeral-pinned",
+            ],
             &cwd,
             &envs,
             None,
@@ -1104,7 +1240,10 @@ esac
 
     // Verify all ephemeral items were removed while pre-existing & promoted items survived.
     assert!(!ephemeral_cli.exists(), "ephemeral-cli should be removed");
-    assert!(keep_tool.exists(), "pre-existing keep-tool must remain intact");
+    assert!(
+        keep_tool.exists(),
+        "pre-existing keep-tool must remain intact"
+    );
 
     let zshrc_after_clean = fs::read_to_string(&zshrc).expect("read .zshrc after clean");
     assert_eq!(
@@ -1113,25 +1252,48 @@ esac
     );
 
     let brew_after_clean = fs::read_to_string(&brew_leaves).expect("read brew leaves after clean");
-    assert!(!brew_after_clean.contains("ephemeral-jq"), "ephemeral-jq should be uninstalled");
-    assert!(brew_after_clean.contains("git\n"), "pre-existing git must remain installed");
+    assert!(
+        !brew_after_clean.contains("ephemeral-jq"),
+        "ephemeral-jq should be uninstalled"
+    );
+    assert!(
+        brew_after_clean.contains("git\n"),
+        "pre-existing git must remain installed"
+    );
     assert!(
         brew_after_clean.contains("ephemeral-pinned"),
         "promoted ephemeral-pinned must remain installed"
     );
 
     let npm_after_clean = fs::read_to_string(&global_npm_json).expect("read npm state after clean");
-    assert!(!npm_after_clean.contains("ephemeral-mcp"), "ephemeral-mcp should be uninstalled");
-    assert!(npm_after_clean.contains("typescript"), "pre-existing typescript must remain intact");
+    assert!(
+        !npm_after_clean.contains("ephemeral-mcp"),
+        "ephemeral-mcp should be uninstalled"
+    );
+    assert!(
+        npm_after_clean.contains("typescript"),
+        "pre-existing typescript must remain intact"
+    );
 
     // --- Verify `zeroside undo` restores quarantined `ephemeral-cli` and `.zshrc` hunk ---
     let cli_receipt_id = receipts
         .iter()
-        .find(|r| r["action"] == "trash" && r["status"] == "success" && r["undo_recipe"]["original_path"].as_str().is_some_and(|p| p.ends_with("ephemeral-cli")))
+        .find(|r| {
+            r["action"] == "trash"
+                && r["status"] == "success"
+                && r["undo_recipe"]["original_path"]
+                    .as_str()
+                    .is_some_and(|p| p.ends_with("ephemeral-cli"))
+        })
         .and_then(|r| r["id"].as_str())
         .expect("find receipt for ephemeral-cli");
     assert_success(
-        &run_cli(&["--state-dir", &state_str, "undo", cli_receipt_id], &cwd, &envs, None),
+        &run_cli(
+            &["--state-dir", &state_str, "undo", cli_receipt_id],
+            &cwd,
+            &envs,
+            None,
+        ),
         "zeroside undo ephemeral-cli",
     );
     assert!(ephemeral_cli.exists(), "undo should restore ephemeral-cli");
@@ -1142,7 +1304,12 @@ esac
         .and_then(|r| r["id"].as_str())
         .expect("find receipt for .zshrc hunk");
     assert_success(
-        &run_cli(&["--state-dir", &state_str, "undo", hunk_receipt_id], &cwd, &envs, None),
+        &run_cli(
+            &["--state-dir", &state_str, "undo", hunk_receipt_id],
+            &cwd,
+            &envs,
+            None,
+        ),
         "zeroside undo .zshrc hunk",
     );
     let zshrc_after_undo = fs::read_to_string(&zshrc).expect("read .zshrc after undo");
@@ -1179,8 +1346,11 @@ fn e2e_r3_git_worktree_metadata_and_temp_files_cleanup() {
     fs::write(repo.join("agent-debug.tmp"), "debug\n").expect("write agent-debug.tmp");
     fs::create_dir_all(repo.join(".agent-tmp")).expect("create .agent-tmp");
     fs::write(repo.join(".agent-tmp/dump.log"), "dump\n").expect("write .agent-tmp/dump.log");
-    fs::write(repo.join("tmp/scratch.tmp"), "untracked inside tracked tmp/\n")
-        .expect("write tmp/scratch.tmp");
+    fs::write(
+        repo.join("tmp/scratch.tmp"),
+        "untracked inside tracked tmp/\n",
+    )
+    .expect("write tmp/scratch.tmp");
 
     // 3) Create clean merged/agent worktree (`agent/task`) and dirty worktree (`agent/wip`).
     let wt_task = tmp.path().join("wt-task");
@@ -1216,7 +1386,14 @@ fn e2e_r3_git_worktree_metadata_and_temp_files_cleanup() {
     // 4) Run `zeroside scan --repo <repo> --json`.
     let scan_raw = assert_success(
         &run_cli(
-            &["--state-dir", &state_str, "scan", "--repo", &repo_str, "--json"],
+            &[
+                "--state-dir",
+                &state_str,
+                "scan",
+                "--repo",
+                &repo_str,
+                "--json",
+            ],
             &repo,
             &envs,
             None,
@@ -1229,11 +1406,26 @@ fn e2e_r3_git_worktree_metadata_and_temp_files_cleanup() {
         .filter_map(|v| v["display_name"].as_str().map(ToString::to_string))
         .collect();
     assert!(keys.contains(".tmp"), "expected .tmp in {keys:?}");
-    assert!(keys.contains("agent-debug.tmp"), "expected agent-debug.tmp in {keys:?}");
-    assert!(keys.contains(".agent-tmp"), "expected .agent-tmp in {keys:?}");
-    assert!(keys.contains("tmp/scratch.tmp"), "expected tmp/scratch.tmp in {keys:?}");
-    assert!(!keys.contains("notes.md"), "notes.md must not be flagged: {keys:?}");
-    assert!(!keys.contains("tmp/committed.txt"), "tmp/committed.txt must not be flagged: {keys:?}");
+    assert!(
+        keys.contains("agent-debug.tmp"),
+        "expected agent-debug.tmp in {keys:?}"
+    );
+    assert!(
+        keys.contains(".agent-tmp"),
+        "expected .agent-tmp in {keys:?}"
+    );
+    assert!(
+        keys.contains("tmp/scratch.tmp"),
+        "expected tmp/scratch.tmp in {keys:?}"
+    );
+    assert!(
+        !keys.contains("notes.md"),
+        "notes.md must not be flagged: {keys:?}"
+    );
+    assert!(
+        !keys.contains("tmp/committed.txt"),
+        "tmp/committed.txt must not be flagged: {keys:?}"
+    );
 
     // 5) Run `zeroside clean --repo <repo> --apply --yes --include-review`.
     assert_success(
@@ -1257,7 +1449,10 @@ fn e2e_r3_git_worktree_metadata_and_temp_files_cleanup() {
     );
 
     // 6) Verify clean worktree AND its `.git/worktrees/<name>` metadata are removed, with git bundle backup.
-    assert!(!wt_task.exists(), "clean worktree wt-task should be removed");
+    assert!(
+        !wt_task.exists(),
+        "clean worktree wt-task should be removed"
+    );
     assert!(
         !repo.join(".git/worktrees/wt-task").exists(),
         ".git/worktrees/wt-task metadata should be removed"
@@ -1276,21 +1471,39 @@ fn e2e_r3_git_worktree_metadata_and_temp_files_cleanup() {
         .expect("read trash dir")
         .flatten()
         .any(|entry| entry.path().join("backup.bundle").is_file());
-    assert!(bundle_exists, "expected git bundle backup in trash directory");
+    assert!(
+        bundle_exists,
+        "expected git bundle backup in trash directory"
+    );
 
     // 7) Verify temp artifacts are gone while dirty worktree, committed files, and `notes.md` remain intact.
     assert!(!repo.join(".tmp").exists(), ".tmp should be removed");
-    assert!(!repo.join("agent-debug.tmp").exists(), "agent-debug.tmp should be removed");
-    assert!(!repo.join(".agent-tmp").exists(), ".agent-tmp should be removed");
-    assert!(!repo.join("tmp/scratch.tmp").exists(), "tmp/scratch.tmp should be removed");
+    assert!(
+        !repo.join("agent-debug.tmp").exists(),
+        "agent-debug.tmp should be removed"
+    );
+    assert!(
+        !repo.join(".agent-tmp").exists(),
+        ".agent-tmp should be removed"
+    );
+    assert!(
+        !repo.join("tmp/scratch.tmp").exists(),
+        "tmp/scratch.tmp should be removed"
+    );
 
     assert!(wt_wip.exists(), "dirty worktree wt-wip must be protected");
     assert_eq!(
         fs::read_to_string(wt_wip.join("wip.txt")).expect("read wip.txt"),
         "uncommitted work\n"
     );
-    assert_eq!(fs::read_to_string(repo.join("README.md")).unwrap(), "# demo\n");
-    assert_eq!(fs::read_to_string(repo.join("src/app.rs")).unwrap(), "fn main() {}\n");
+    assert_eq!(
+        fs::read_to_string(repo.join("README.md")).unwrap(),
+        "# demo\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("src/app.rs")).unwrap(),
+        "fn main() {}\n"
+    );
     assert_eq!(
         fs::read_to_string(repo.join("tmp/committed.txt")).unwrap(),
         "keep committed\n"

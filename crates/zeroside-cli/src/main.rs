@@ -1,25 +1,32 @@
+mod cgroup;
+mod daemon;
+mod doctor;
+mod mcp;
+mod promote;
+mod service;
+mod shared;
+mod trash_cmd;
 mod tui;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::OsStr;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use tracing_subscriber::EnvFilter;
 use zeroside_adapters::{
-    AgentKind, HookEvent, default_agent_config_paths, detect_installed_agents,
-    install_agent_hooks, parse_hook_payload,
+    AgentKind, HookEvent, HookStatusDetail, default_agent_config_paths, detect_agent_ancestor_pid,
+    detect_installed_agents, inspect_agent_hooks, install_agent_hooks, parse_hook_payload,
+    uninstall_agent_hooks,
 };
 use zeroside_ast::{analyze_shell_command, extract_command_from_argv};
 use zeroside_core::{
-    Attribution, CleanupMode, Confidence, DiscoveredResource, GcRoot, INTERNAL_ENV_KEY, Ledger,
-    PolicyDecision, PolicyEngine, ReceiptStatus, ResourceKind, ResourceRecord, ResourceState,
-    RestoreOutcome, RootKind, RootStatus, SESSION_ENV_KEY, Scope, TrashManager, ZerosideConfig,
-    effective_home_dir, new_id, now_unix_secs, short_id,
+    Confidence, GcRoot, Ledger, PolicyEngine, ReceiptStatus, ResourceRecord, RootKind, RootStatus,
+    SESSION_ENV_KEY, Scope, TrashManager, ZerosideConfig, effective_home_dir, new_id,
+    now_unix_secs, short_id,
 };
-use zeroside_providers::{CleanupContext, ProviderRegistry, ScanContext, Snapshot};
+use zeroside_providers::{CleanupContext, Snapshot};
 
 const CONCURRENT_SNAPSHOT_WINDOW_SECS: i64 = 120;
 
@@ -113,11 +120,14 @@ enum Commands {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
-    /// Detect installed coding agents and install non-blocking lifecycle hooks.
+    /// Detect installed coding agents and install, inspect, or uninstall lifecycle hooks.
     Init {
         /// Only detect installed agents and report hook status without modifying files.
         #[arg(long)]
         check: bool,
+        /// Remove zeroside lifecycle hooks from detected or selected agent configs.
+        #[arg(long)]
+        uninstall: bool,
         /// Target specific agent(s) instead of auto-detected ones (e.g. --agent claude-code).
         #[arg(long = "agent", value_enum)]
         agents: Vec<CliAgent>,
@@ -135,6 +145,20 @@ enum Commands {
         #[arg(required = true)]
         targets: Vec<String>,
     },
+    /// Mark one or more tracked resources as ignored (excluded from future scan/clean).
+    Ignore {
+        /// One or more resource IDs, ID prefixes/suffixes, or target keys to ignore.
+        #[arg(required = true)]
+        targets: Vec<String>,
+    },
+    /// Restore one or more ignored resources back to active tracking.
+    Unignore {
+        /// One or more resource IDs, ID prefixes/suffixes, or target keys to unignore.
+        #[arg(required = true)]
+        targets: Vec<String>,
+    },
+    /// Run read-only diagnostics on ledger integrity, trash, hooks, daemon, and external tools.
+    Doctor,
     /// Restore a soft-deleted resource, revert an RC hunk removal, or inspect a git bundle backup from a cleanup receipt.
     Undo {
         /// Receipt ID or prefix returned by a previous `zeroside clean`.
@@ -148,11 +172,22 @@ enum Commands {
         /// Disable ephemeral prefix routing (`NPM_CONFIG_PREFIX`, `CARGO_INSTALL_ROOT`, `UV_TOOL_DIR`, etc.).
         #[arg(long)]
         no_ephemeral_prefix: bool,
+        /// Disable optional Linux `systemd-run --user --scope` cgroup wrapping.
+        #[arg(long)]
+        no_cgroup: bool,
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
     },
-    /// Start the optional lightweight background daemon (`zerosided`).
-    Daemon,
+    /// Inspect and prune quarantined entries in the trash directory.
+    Trash {
+        #[command(subcommand)]
+        action: trash_cmd::TrashCommand,
+    },
+    /// Manage or run the optional lightweight background daemon (`zerosided`).
+    Daemon {
+        #[command(subcommand)]
+        action: Option<daemon::DaemonCommand>,
+    },
     /// Open the interactive batch wizard TUI for multi-select clean and promote.
     Ui {
         /// Restrict git worktree and temp inspection to a specific repository.
@@ -236,22 +271,25 @@ struct InstallWindowMarker {
     last_post_at: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-struct InitCheckEntry {
-    kind: AgentKind,
-    config_path: PathBuf,
-    detected: bool,
-    configured: bool,
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     init_tracing(cli.verbose);
 
-    let cfg = ZerosideConfig::resolve(cli.state_dir.clone())?;
-    let db_path = cli.db.unwrap_or_else(|| cfg.ledger_path());
-    let trash_dir = cli.trash_dir.unwrap_or_else(|| cfg.trash_dir());
+    if let Commands::Mcp = cli.command {
+        mcp::handle_mcp(cli.state_dir.clone(), cli.db.clone(), cli.trash_dir.clone()).await?;
+        return Ok(());
+    }
+
+    let project_dir: Option<PathBuf> = match &cli.command {
+        Commands::Scan { repo, .. } | Commands::Clean { repo, .. } | Commands::Ui { repo, .. } => {
+            repo.clone().or_else(|| std::env::current_dir().ok())
+        }
+        _ => std::env::current_dir().ok(),
+    };
+    let cfg = ZerosideConfig::resolve_for_dir(cli.state_dir.clone(), project_dir.as_deref())?;
+    let db_path = cli.db.clone().unwrap_or_else(|| cfg.ledger_path());
+    let trash_dir = cli.trash_dir.clone().unwrap_or_else(|| cfg.trash_dir());
 
     match cli.command {
         Commands::Scan {
@@ -262,14 +300,7 @@ async fn main() -> Result<()> {
             no_save,
         } => {
             handle_scan(
-                &cfg,
-                &db_path,
-                cli.json,
-                repo,
-                workspace,
-                provider,
-                local_only,
-                no_save,
+                &cfg, &db_path, cli.json, repo, workspace, provider, local_only, no_save,
             )
             .await?;
         }
@@ -326,57 +357,57 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Commands::Init { check, agents } => {
-            handle_init(cli.json, check, &agents)?;
+        Commands::Init {
+            check,
+            uninstall,
+            agents,
+        } => {
+            handle_init(cli.json, check, uninstall, &agents)?;
         }
         Commands::Hook { agent, event } => {
-            handle_hook(&cfg, &db_path, agent.into(), event.into()).await?;
+            handle_hook(&cfg, &db_path, agent.into(), event.into()).await;
         }
         Commands::Promote { targets } => {
             let ledger = Ledger::open(&db_path)?;
-            let mut promoted = Vec::new();
-            let mut missing = Vec::new();
-            for target in &targets {
-                match ledger.promote_resource(target)? {
-                    Some(rec) => promoted.push(rec),
-                    None => missing.push(target.as_str()),
-                }
-            }
-            if cli.json {
-                println!("{}", serde_json::to_string_pretty(&promoted)?);
-            } else {
-                for rec in &promoted {
-                    println!(
-                        "Promoted {} [{}] `{}` — pinned permanently and immune to GC.",
-                        short_id(&rec.id),
-                        rec.provider,
-                        rec.display_name
-                    );
-                }
-                for m in &missing {
-                    eprintln!("Warning: no tracked resource matching `{m}` found in ledger");
-                }
-            }
-            if promoted.is_empty() && !missing.is_empty() {
-                bail!("no matching resources found to promote");
-            }
+            promote::handle_promote(&ledger, &cfg, &targets, cli.json)?;
+        }
+        Commands::Ignore { targets } => {
+            let ledger = Ledger::open(&db_path)?;
+            handle_ignore(&ledger, &targets, true, cli.json)?;
+        }
+        Commands::Unignore { targets } => {
+            let ledger = Ledger::open(&db_path)?;
+            handle_ignore(&ledger, &targets, false, cli.json)?;
+        }
+        Commands::Doctor => {
+            doctor::handle_doctor(&cfg, &db_path, &trash_dir, cli.json).await?;
         }
         Commands::Undo { receipt_id } => {
-            handle_undo(&db_path, trash_dir, cli.json, &receipt_id)?;
+            handle_undo(&db_path, trash_dir, cli.json, &receipt_id).await?;
         }
         Commands::Wrap {
             agent,
             no_ephemeral_prefix,
+            no_cgroup,
             cmd,
         } => {
             let exit_code =
-                handle_wrap(&cfg, &db_path, agent, no_ephemeral_prefix, cmd).await?;
+                handle_wrap(&cfg, &db_path, agent, no_ephemeral_prefix, no_cgroup, cmd).await?;
             if exit_code != 0 {
                 std::process::exit(exit_code);
             }
         }
-        Commands::Daemon => {
-            println!("zeroside daemon is scheduled for v0.3.");
+        Commands::Trash { action } => {
+            trash_cmd::handle_trash(action, &cfg, &trash_dir, cli.json)?;
+        }
+        Commands::Daemon { action } => {
+            let flags = daemon::DaemonStartFlags {
+                state_dir: cli.state_dir.clone(),
+                db: cli.db.clone(),
+                trash_dir: cli.trash_dir.clone(),
+                verbose: cli.verbose,
+            };
+            daemon::handle_daemon(action, &cfg, &db_path, &trash_dir, &flags, cli.json).await?;
         }
         Commands::Ui {
             repo,
@@ -387,16 +418,16 @@ async fn main() -> Result<()> {
             force,
         } => {
             let ledger = Ledger::open(&db_path)?;
-            let _ = ledger.reconcile_dead_roots(is_pid_alive, 0);
-            let registry = ProviderRegistry::with_config_and_overrides(
-        Some(&cfg.providers_dir()),
-        &cfg.watchlist_paths,
-        &cfg.shell_rc_files,
-    );
+            let _ = ledger.reconcile_dead_roots_with_pid_check(
+                shared::is_pid_alive_with_start,
+                cfg.session_grace_secs,
+                Some(cfg.session_ttl_secs),
+            );
+            let registry = shared::build_providers(&cfg);
             let cleanup_ctx = CleanupContext::new(trash_dir);
             let explicit_repo = repo.is_some();
             let include_global = !local_only && !explicit_repo;
-            let provider_filters = normalize_provider_filters(provider);
+            let provider_filters = shared::normalize_provider_filters(provider);
             let _ = tui::run_interactive_tui(
                 &ledger,
                 &registry,
@@ -419,7 +450,7 @@ async fn main() -> Result<()> {
             .await?;
         }
         Commands::Mcp => {
-            println!("zeroside mcp server is scheduled for v0.3.");
+            unreachable!("handled before general config resolution");
         }
     }
 
@@ -438,19 +469,19 @@ async fn handle_scan(
     no_save: bool,
 ) -> Result<()> {
     let ledger = Ledger::open(db_path)?;
-    let _ = ledger.reconcile_dead_roots(is_pid_alive, 0);
-
-    let registry = ProviderRegistry::with_config_and_overrides(
-        Some(&cfg.providers_dir()),
-        &cfg.watchlist_paths,
-        &cfg.shell_rc_files,
+    let _ = ledger.reconcile_dead_roots_with_pid_check(
+        shared::is_pid_alive_with_start,
+        cfg.session_grace_secs,
+        Some(cfg.session_ttl_secs),
     );
-    let provider_filters = normalize_provider_filters(provider);
+
+    let registry = shared::build_providers(cfg);
+    let provider_filters = shared::normalize_provider_filters(provider);
     let explicit_repo = repo.is_some();
     let include_global = !local_only && !explicit_repo;
     let effective_repo_filter = repo.as_deref();
 
-    let findings = run_host_scan(
+    let findings = shared::run_host_scan(
         &ledger,
         &registry,
         cfg,
@@ -462,28 +493,9 @@ async fn handle_scan(
     )
     .await?;
 
-    let (mut pinned_set, _) = ledger.list_promoted_targets()?;
-    for pinned in &cfg.pinned_targets {
-        pinned_set.insert(pinned.clone());
-    }
-
-    let fresh_records = if no_save {
-        None
-    } else {
-        Some(ledger.sync_discovered(&findings)?)
-    };
-
-    let mut reasons_by_key: HashMap<(String, String), String> = HashMap::new();
-    for f in &findings {
-        reasons_by_key.insert(
-            (f.provider.clone(), f.target_key.clone()),
-            f.reason.clone(),
-        );
-    }
-
-    let persisted_unreachable = ledger.find_unreachable_resources()?;
-
     if no_save && json_out {
+        let pinned_set = shared::collect_pinned_set(&ledger, cfg)?;
+        let persisted_unreachable = ledger.find_unreachable_resources()?;
         let mut unified_findings = Vec::new();
         let mut seen_keys: HashSet<(String, String)> = HashSet::new();
 
@@ -492,7 +504,11 @@ async fn handle_scan(
                 continue;
             }
             if let Some(repo_path) = effective_repo_filter
-                && !matches_repo_filter_parts(&item.provider, &item.rollback_recipe, repo_path)
+                && !shared::matches_repo_filter_parts(
+                    &item.provider,
+                    &item.rollback_recipe,
+                    repo_path,
+                )
             {
                 continue;
             }
@@ -501,7 +517,7 @@ async fn handle_scan(
         }
 
         for rec in persisted_unreachable {
-            if !should_include_persisted_record(
+            if !shared::should_include_persisted_record(
                 &rec,
                 &pinned_set,
                 &provider_filters,
@@ -512,7 +528,7 @@ async fn handle_scan(
             }
             let key = (rec.provider.clone(), rec.target_key.clone());
             if seen_keys.insert(key) {
-                unified_findings.push(record_to_discovered(&rec));
+                unified_findings.push(shared::record_to_discovered(&rec));
             }
         }
 
@@ -527,131 +543,63 @@ async fn handle_scan(
         return Ok(());
     }
 
-    let mut unified_records: Vec<ResourceRecord> = Vec::new();
-    let mut seen_keys: HashSet<(String, String)> = HashSet::new();
-    let mut skipped_promoted = 0usize;
-
-    if let Some(recs) = fresh_records {
-        for rec in recs {
-            if matches!(rec.state, ResourceState::Promoted | ResourceState::Ignored)
-                || is_pinned_record(&rec, &pinned_set)
-            {
-                skipped_promoted += 1;
-                seen_keys.insert((rec.provider.clone(), rec.target_key.clone()));
-                continue;
-            }
-            if let Some(repo_path) = effective_repo_filter
-                && !matches_repo_filter(&rec, repo_path)
-            {
-                seen_keys.insert((rec.provider.clone(), rec.target_key.clone()));
-                continue;
-            }
-            if seen_keys.insert((rec.provider.clone(), rec.target_key.clone())) {
-                unified_records.push(rec);
-            }
-        }
-    } else {
-        for item in &findings {
-            if pinned_set.contains(&item.target_key) || pinned_set.contains(&item.display_name) {
-                skipped_promoted += 1;
-                seen_keys.insert((item.provider.clone(), item.target_key.clone()));
-                continue;
-            }
-            if let Some(repo_path) = effective_repo_filter
-                && !matches_repo_filter_parts(&item.provider, &item.rollback_recipe, repo_path)
-            {
-                seen_keys.insert((item.provider.clone(), item.target_key.clone()));
-                continue;
-            }
-            let now = now_unix_secs();
-            let synthetic = ResourceRecord {
-                id: "--------".into(),
-                provider: item.provider.clone(),
-                kind: item.kind,
-                target_key: item.target_key.clone(),
-                display_name: item.display_name.clone(),
-                trigger_cmd: item.trigger_cmd.clone(),
-                confidence: item.confidence,
-                risk_level: item.risk_level,
-                state: ResourceState::Active,
-                memory_bytes: item.memory_bytes,
-                disk_bytes: item.disk_bytes,
-                rollback_recipe: item.rollback_recipe.clone(),
-                created_at: now,
-                updated_at: now,
-            };
-            if seen_keys.insert((synthetic.provider.clone(), synthetic.target_key.clone())) {
-                unified_records.push(synthetic);
-            }
-        }
-    }
-
-    for rec in persisted_unreachable {
-        if !should_include_persisted_record(
-            &rec,
-            &pinned_set,
-            &provider_filters,
-            effective_repo_filter,
+    let assembled = shared::assemble_scan_records(
+        &ledger,
+        cfg,
+        &findings,
+        shared::ScanAssemblyOptions {
+            repo_filter: effective_repo_filter,
+            provider_filters: &provider_filters,
             include_global,
-        ) {
-            continue;
-        }
-        if seen_keys.insert((rec.provider.clone(), rec.target_key.clone())) {
-            unified_records.push(rec);
-        }
-    }
-
-    unified_records.sort_by(|a, b| {
-        b.confidence
-            .cmp(&a.confidence)
-            .then_with(|| b.memory_bytes.cmp(&a.memory_bytes))
-            .then_with(|| b.disk_bytes.cmp(&a.disk_bytes))
-    });
+            no_save,
+        },
+    )?;
 
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&unified_records)?);
+        println!("{}", serde_json::to_string_pretty(&assembled.records)?);
         return Ok(());
     }
 
-    if unified_records.is_empty() {
+    if assembled.records.is_empty() {
         println!("zeroside: host looks clean (0 orphan side effects detected).");
         return Ok(());
     }
 
-    let total_mem: u64 = unified_records.iter().map(|r| r.memory_bytes).sum();
-    let total_disk: u64 = unified_records.iter().map(|r| r.disk_bytes).sum();
+    let total_mem: u64 = assembled.records.iter().map(|r| r.memory_bytes).sum();
+    let total_disk: u64 = assembled.records.iter().map(|r| r.disk_bytes).sum();
     let policy = PolicyEngine::new();
 
     println!(
         "Found {} candidate side effect(s) ({} RAM, {} disk){}:",
-        unified_records.len(),
-        format_bytes(total_mem),
-        format_bytes(total_disk),
-        if skipped_promoted > 0 {
-            format!(", {skipped_promoted} promoted/ignored skipped")
+        assembled.records.len(),
+        shared::format_bytes(total_mem),
+        shared::format_bytes(total_disk),
+        if assembled.skipped_promoted > 0 {
+            format!(", {} promoted/ignored skipped", assembled.skipped_promoted)
         } else {
             String::new()
         }
     );
 
-    for rec in &unified_records {
+    for rec in &assembled.records {
         let short = if rec.id == "--------" {
             "--------"
         } else {
             short_id(&rec.id)
         };
         let decision = policy.evaluate(rec.confidence, rec.risk_level);
-        let reason = reasons_by_key
+        let reason = assembled
+            .reasons_by_key
             .get(&(rec.provider.clone(), rec.target_key.clone()))
             .cloned()
-            .unwrap_or_else(|| fallback_reason(rec));
+            .unwrap_or_else(|| shared::fallback_reason(rec));
         println!(
             "  {}  [{:<10}] {:<34} {:>8} RAM  {:>8} disk  {:?}/{:?} -> {:?}",
             short,
             rec.provider,
-            truncate(&rec.display_name, 34),
-            format_bytes(rec.memory_bytes),
-            format_bytes(rec.disk_bytes),
+            shared::truncate(&rec.display_name, 34),
+            shared::format_bytes(rec.memory_bytes),
+            shared::format_bytes(rec.disk_bytes),
             rec.confidence,
             rec.risk_level,
             decision,
@@ -659,7 +607,7 @@ async fn handle_scan(
         println!("            reason: {reason}");
     }
 
-    if !no_save && !unified_records.is_empty() {
+    if !no_save && !assembled.records.is_empty() {
         println!(
             "\nNext: run `zeroside ui --no-rescan` (or `zeroside clean -i`) to batch-select, clean, or promote."
         );
@@ -686,16 +634,16 @@ async fn handle_clean(
     no_rescan: bool,
 ) -> Result<()> {
     let ledger = Ledger::open(db_path)?;
-    let _ = ledger.reconcile_dead_roots(is_pid_alive, 0);
-
-    let registry = ProviderRegistry::with_config_and_overrides(
-        Some(&cfg.providers_dir()),
-        &cfg.watchlist_paths,
-        &cfg.shell_rc_files,
+    let _ = ledger.reconcile_dead_roots_with_pid_check(
+        shared::is_pid_alive_with_start,
+        cfg.session_grace_secs,
+        Some(cfg.session_ttl_secs),
     );
-    let provider_filters = normalize_provider_filters(provider);
+
+    let registry = shared::build_providers(cfg);
+    let provider_filters = shared::normalize_provider_filters(provider);
     let policy = PolicyEngine::new();
-    let cleanup_ctx = CleanupContext::new(trash_dir);
+    let cleanup_ctx = CleanupContext::new(trash_dir.clone());
 
     if interactive {
         let explicit_repo = repo.is_some();
@@ -726,7 +674,7 @@ async fn handle_clean(
     if !no_rescan && id.is_none() {
         let explicit_repo = repo.is_some();
         let include_global = !explicit_repo;
-        let findings = run_host_scan(
+        let findings = shared::run_host_scan(
             &ledger,
             &registry,
             cfg,
@@ -740,41 +688,24 @@ async fn handle_clean(
         let _ = ledger.sync_discovered(&findings)?;
     }
 
-    let (mut pinned_set, _) = ledger.list_promoted_targets()?;
-    for pinned in &cfg.pinned_targets {
-        pinned_set.insert(pinned.clone());
-    }
-
-    let mut candidates: Vec<ResourceRecord> = if let Some(ref query) = id {
-        match ledger.find_resource(query)? {
-            Some(rec) => vec![rec],
-            None => bail!("no resource matching `{query}` found in ledger"),
-        }
-    } else if let Some(ref sid) = session {
-        ledger.find_unreachable_for_session(sid)?
-    } else {
-        ledger.find_unreachable_resources()?
-    };
-
-    candidates.retain(|rec| {
-        if is_pinned_record(rec, &pinned_set)
-            || matches!(rec.state, ResourceState::Promoted | ResourceState::Ignored)
-        {
-            return false;
-        }
-        if !provider_filters.is_empty() && !provider_filters.iter().any(|p| p == &rec.provider) {
-            return false;
-        }
-        if id.is_none()
-            && let Some(ref repo_path) = repo
-            && !matches_repo_filter(rec, repo_path)
-        {
-            return false;
-        }
-        !is_stale_missing_resource(rec)
-    });
+    let candidates = shared::assemble_clean_candidates(
+        &ledger,
+        cfg,
+        shared::CleanCandidateFilter {
+            provider_filters: &provider_filters,
+            session_id: session.as_deref(),
+            resource_id: id.as_deref(),
+            repo_filter: repo.as_deref(),
+        },
+    )?;
 
     if candidates.is_empty() {
+        if apply
+            && yes
+            && let Err(err) = TrashManager::new(trash_dir).prune_expired(cfg.trash_ttl_days)
+        {
+            eprintln!("Warning: automatic trash pruning failed: {err}");
+        }
         if json_out {
             println!("[]");
         } else {
@@ -790,73 +721,62 @@ async fn handle_clean(
         );
     }
 
-    let mut receipts = Vec::new();
-    let mut skipped = 0usize;
+    let report = shared::execute_clean_candidates(
+        &ledger,
+        &registry,
+        &cleanup_ctx,
+        &candidates,
+        shared::CleanExecutionOptions {
+            apply,
+            include_review,
+            allow_prompt_review_by_id: id.is_some(),
+            force,
+        },
+    )
+    .await?;
 
-    for rec in &candidates {
-        let decision = policy.evaluate(rec.confidence, rec.risk_level);
-        let sid_short = short_id(&rec.id);
+    if apply && let Err(err) = TrashManager::new(trash_dir).prune_expired(cfg.trash_ttl_days) {
+        eprintln!("Warning: automatic trash pruning failed: {err}");
+    }
 
-        if is_dry_run {
-            let Some(prov) = registry.get(&rec.provider) else {
-                continue;
-            };
-            let rcpt = prov
-                .cleanup(rec, CleanupMode::DryRun, &cleanup_ctx)
-                .await?;
-            if !json_out {
+    let by_id: HashMap<&str, &ResourceRecord> =
+        candidates.iter().map(|r| (r.id.as_str(), r)).collect();
+
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report.receipts)?);
+    } else if is_dry_run {
+        for rcpt in &report.receipts {
+            if let Some(rec) = by_id.get(rcpt.resource_id.as_str()) {
+                let decision = policy.evaluate(rec.confidence, rec.risk_level);
                 println!(
                     "  [dry-run] {} [{:<10}] {:<32} ({:?} -> {:?})",
-                    sid_short,
+                    short_id(&rec.id),
                     rec.provider,
-                    truncate(&rec.display_name, 32),
+                    shared::truncate(&rec.display_name, 32),
                     rec.confidence,
                     decision
                 );
             }
-            receipts.push(rcpt);
-            continue;
         }
-
-        let allowed = match decision {
-            PolicyDecision::AutoClean | PolicyDecision::SoftTrash => true,
-            PolicyDecision::PromptReview => include_review || id.is_some() || force,
-            PolicyDecision::ReportOnly => force,
-        };
-        if !allowed {
-            skipped += 1;
-            if !json_out {
-                println!(
-                    "  [skip]    {} [{:<10}] {} (policy={:?}; use --include-review, `zeroside ui`, or --force)",
-                    sid_short, rec.provider, rec.display_name, decision
-                );
-            }
-            continue;
+        println!(
+            "\nDry-run complete ({} candidate(s)). Run `zeroside ui --no-rescan` to batch-select or `zeroside clean --apply --yes` for policy-safe GC.",
+            report.receipts.len()
+        );
+    } else {
+        for item in &report.skipped {
+            println!(
+                "  [skip]    {} [{:<10}] {} (policy={:?}; use --include-review, `zeroside ui`, or --force)",
+                short_id(&item.resource_id),
+                item.provider,
+                item.display_name,
+                item.decision
+            );
         }
-
-        let Some(prov) = registry.get(&rec.provider) else {
-            skipped += 1;
-            continue;
-        };
-
-        let mode = if force {
-            CleanupMode::Force
-        } else {
-            CleanupMode::SoftTrash
-        };
-        let rcpt = prov.cleanup(rec, mode, &cleanup_ctx).await?;
-        ledger.record_receipt(&rcpt)?;
-
-        if rcpt.status == ReceiptStatus::Success {
-            let new_state = if rcpt.trash_path.is_some() {
-                ResourceState::Quarantined
-            } else {
-                ResourceState::Cleaned
+        for rcpt in &report.receipts {
+            let Some(rec) = by_id.get(rcpt.resource_id.as_str()) else {
+                continue;
             };
-            ledger.set_resource_state(&rec.id, new_state)?;
-        }
-
-        if !json_out {
+            let sid_short = short_id(&rec.id);
             let rcpt_short = short_id(&rcpt.id);
             match rcpt.status {
                 ReceiptStatus::Success => {
@@ -882,57 +802,96 @@ async fn handle_clean(
                 _ => {}
             }
         }
-        receipts.push(rcpt);
-    }
-
-    if json_out {
-        println!("{}", serde_json::to_string_pretty(&receipts)?);
-    } else if is_dry_run {
-        println!(
-            "\nDry-run complete ({} candidate(s)). Run `zeroside ui --no-rescan` to batch-select or `zeroside clean --apply --yes` for policy-safe GC.",
-            receipts.len()
-        );
-    } else {
-        let ok_count = receipts
+        let ok_count = report
+            .receipts
             .iter()
             .filter(|r| r.status == ReceiptStatus::Success)
             .count();
-        let fail_count = receipts
+        let fail_count = report
+            .receipts
             .iter()
             .filter(|r| r.status == ReceiptStatus::Failed)
             .count();
-        println!("\nDone: {ok_count} cleaned, {fail_count} failed, {skipped} skipped.");
+        println!(
+            "\nDone: {ok_count} cleaned, {fail_count} failed, {} skipped.",
+            report.skipped.len()
+        );
     }
 
     Ok(())
 }
 
-fn handle_init(json_out: bool, check: bool, selected_agents: &[CliAgent]) -> Result<()> {
+fn handle_ignore(ledger: &Ledger, targets: &[String], ignore: bool, json_out: bool) -> Result<()> {
+    let mut results = Vec::new();
+    let mut missing = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    for target in targets {
+        let updated = if ignore {
+            ledger.ignore_resource(target)?
+        } else {
+            ledger.unignore_resource(target)?
+        };
+        match updated {
+            Some(rec) => {
+                if seen_ids.insert(rec.id.clone()) {
+                    results.push(rec);
+                }
+            }
+            None => missing.push(target.as_str()),
+        }
+    }
+
+    for m in &missing {
+        eprintln!("Warning: no tracked resource matching `{m}` found in ledger");
+    }
+    if results.is_empty() && !missing.is_empty() {
+        let verb = if ignore { "ignore" } else { "unignore" };
+        bail!("no matching resources found to {verb}");
+    }
+
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&results)?);
+    } else {
+        let verb = if ignore { "Ignored" } else { "Unignored" };
+        for rec in &results {
+            println!(
+                "{verb} {} [{}] `{}` (state={:?}).",
+                short_id(&rec.id),
+                rec.provider,
+                rec.display_name,
+                rec.state
+            );
+        }
+    }
+    Ok(())
+}
+
+fn handle_init(
+    json_out: bool,
+    check: bool,
+    uninstall: bool,
+    selected_agents: &[CliAgent],
+) -> Result<()> {
+    if check && uninstall {
+        bail!("`--check` and `--uninstall` cannot be combined");
+    }
+
     let detected = detect_installed_agents();
     let explicit_kinds: Vec<AgentKind> = selected_agents.iter().copied().map(Into::into).collect();
 
     if check {
-        let entries: Vec<InitCheckEntry> = if explicit_kinds.is_empty() {
+        let entries: Vec<HookStatusDetail> = if explicit_kinds.is_empty() {
             detected
                 .iter()
-                .map(|a| InitCheckEntry {
-                    kind: a.kind,
-                    config_path: a.config_path.clone(),
-                    detected: a.detected,
-                    configured: is_agent_hooks_configured(&a.config_path),
-                })
+                .map(|a| inspect_agent_hooks(a.kind, &a.config_path))
                 .collect()
         } else {
             explicit_kinds
                 .iter()
                 .map(|&kind| {
-                    let (config_path, dir) = default_agent_config_paths(kind);
-                    InitCheckEntry {
-                        kind,
-                        configured: is_agent_hooks_configured(&config_path),
-                        detected: dir.exists(),
-                        config_path,
-                    }
+                    let (config_path, _) = default_agent_config_paths(kind);
+                    inspect_agent_hooks(kind, &config_path)
                 })
                 .collect()
         };
@@ -943,17 +902,74 @@ fn handle_init(json_out: bool, check: bool, selected_agents: &[CliAgent]) -> Res
             println!("Agent hook detection (check-only, no files modified):");
             for entry in &entries {
                 let det_label = if entry.detected { "found" } else { "not found" };
-                let cfg_label = if entry.configured {
-                    "configured"
+                let cfg_label = if entry.configured && entry.bin_exists {
+                    "configured".to_string()
+                } else if entry.configured {
+                    "stale binary".to_string()
+                } else if entry.configured_events > 0 {
+                    format!(
+                        "partial ({}/{})",
+                        entry.configured_events, entry.expected_events
+                    )
                 } else {
-                    "not configured"
+                    "not configured".to_string()
                 };
                 println!(
-                    "  - {:<12} {:<10} [{:<14}] {}",
-                    entry.kind.as_str(),
+                    "  - {:<12} {:<10} [{:<16}] {}",
+                    entry.agent.as_str(),
                     det_label,
                     cfg_label,
                     entry.config_path.display()
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    if uninstall {
+        let targets: Vec<(AgentKind, PathBuf)> = if explicit_kinds.is_empty() {
+            detected
+                .into_iter()
+                .filter(|a| a.detected || a.config_path.exists())
+                .map(|a| (a.kind, a.config_path))
+                .collect()
+        } else {
+            explicit_kinds
+                .into_iter()
+                .map(|kind| {
+                    let (config_path, _) = default_agent_config_paths(kind);
+                    (kind, config_path)
+                })
+                .collect()
+        };
+
+        let mut results = Vec::with_capacity(targets.len());
+        for (kind, config_path) in targets {
+            results.push(uninstall_agent_hooks(kind, &config_path)?);
+        }
+
+        if json_out {
+            println!("{}", serde_json::to_string_pretty(&results)?);
+        } else if results.is_empty() {
+            println!("No installed coding agent configs found to uninstall.");
+        } else {
+            for res in &results {
+                let status = if res.changed {
+                    format!("removed {} hook(s)", res.removed_count)
+                } else {
+                    "not configured".to_string()
+                };
+                let backup_note = res
+                    .backup_path
+                    .as_ref()
+                    .map(|b| format!(" (backup: {})", b.display()))
+                    .unwrap_or_default();
+                println!(
+                    "  {:<12} {:<20} {}{}",
+                    res.agent.as_str(),
+                    status,
+                    res.config_path.display(),
+                    backup_note
                 );
             }
         }
@@ -1013,64 +1029,35 @@ fn handle_init(json_out: bool, check: bool, selected_agents: &[CliAgent]) -> Res
     Ok(())
 }
 
-fn handle_undo(db_path: &Path, trash_dir: PathBuf, json_out: bool, receipt_id: &str) -> Result<()> {
+async fn handle_undo(
+    db_path: &Path,
+    trash_dir: PathBuf,
+    json_out: bool,
+    receipt_id: &str,
+) -> Result<()> {
     let ledger = Ledger::open(db_path)?;
-    let Some(receipt) = ledger.get_receipt(receipt_id)? else {
-        bail!("no cleanup receipt matching `{receipt_id}` found");
-    };
-    if receipt.status == ReceiptStatus::Undone {
-        if json_out {
-            println!(
-                "{}",
-                serde_json::json!({ "receipt_id": receipt.id, "status": "already_undone" })
-            );
-        } else {
-            println!("Receipt `{}` was already undone.", receipt.id);
-        }
+    let outcome = shared::execute_undo_with_trash_dir(&ledger, &trash_dir, receipt_id).await?;
+
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&outcome)?);
         return Ok(());
     }
-    if receipt.trash_path.is_none() {
-        bail!(
-            "receipt `{}` (action={}) has no quarantine backup and cannot be automatically undone",
-            receipt.id,
-            receipt.action.as_str()
-        );
+
+    if outcome.status.as_deref() == Some("already_undone") {
+        println!("Receipt `{}` was already undone.", outcome.receipt_id);
+        return Ok(());
     }
 
-    let trash = TrashManager::new(trash_dir);
-    match trash.restore(&receipt.id)? {
-        RestoreOutcome::RestoredPath { original_path } => {
-            ledger.mark_receipt_undone(&receipt.id)?;
-            ledger.set_resource_state(&receipt.resource_id, ResourceState::Active)?;
-            if json_out {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "receipt_id": receipt.id,
-                        "outcome": "restored_path",
-                        "original_path": original_path,
-                    })
-                );
-            } else {
+    match outcome.outcome.as_deref() {
+        Some("restored_path") => {
+            if let Some(ref original_path) = outcome.original_path {
                 println!("Restored `{}` from quarantine.", original_path.display());
             }
         }
-        RestoreOutcome::GitBundleAvailable {
-            bundle_path,
-            original_path,
-        } => {
-            if json_out {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "receipt_id": receipt.id,
-                        "outcome": "git_bundle_available",
-                        "bundle_path": bundle_path,
-                        "original_path": original_path,
-                    })
-                );
-            } else {
-                let target_hint = original_path
+        Some("git_bundle_available") => {
+            if let Some(ref bundle_path) = outcome.bundle_path {
+                let target_hint = outcome
+                    .original_path
                     .as_ref()
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "./restored-worktree".into());
@@ -1082,22 +1069,19 @@ fn handle_undo(db_path: &Path, trash_dir: PathBuf, json_out: bool, receipt_id: &
                 );
             }
         }
-        RestoreOutcome::RestoredRcHunk { rc_path } => {
-            ledger.mark_receipt_undone(&receipt.id)?;
-            ledger.set_resource_state(&receipt.resource_id, ResourceState::Active)?;
-            if json_out {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "receipt_id": receipt.id,
-                        "outcome": "restored_rc_hunk",
-                        "rc_path": rc_path,
-                    })
-                );
-            } else {
+        Some("restored_rc_hunk") => {
+            if let Some(ref rc_path) = outcome.rc_path {
                 println!("Restored shell RC hunk into `{}`.", rc_path.display());
             }
         }
+        Some("unpromoted") => {
+            println!(
+                "Unpromoted resource `{}` (removed {} graduated symlink(s)).",
+                outcome.resource_id.as_deref().unwrap_or(""),
+                outcome.removed_symlinks.len()
+            );
+        }
+        _ => {}
     }
 
     Ok(())
@@ -1108,6 +1092,7 @@ async fn handle_wrap(
     db_path: &Path,
     agent: Option<String>,
     no_ephemeral_prefix: bool,
+    no_cgroup: bool,
     cmd: Vec<String>,
 ) -> Result<i32> {
     if cmd.is_empty() {
@@ -1115,19 +1100,15 @@ async fn handle_wrap(
     }
 
     let ledger = Ledger::open(db_path)?;
-    let registry = ProviderRegistry::with_config_and_overrides(
-        Some(&cfg.providers_dir()),
-        &cfg.watchlist_paths,
-        &cfg.shell_rc_files,
-    );
+    let registry = shared::build_providers(cfg);
 
     let session_id = new_id();
     let use_ephemeral_prefix = !no_ephemeral_prefix && cfg.ephemeral_prefix;
     let (tmp_dir, prefix_dir) =
-        ensure_session_dirs(&cfg.sessions_dir(), &session_id, use_ephemeral_prefix)?;
+        shared::ensure_session_dirs(&cfg.sessions_dir(), &session_id, use_ephemeral_prefix)?;
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let repo_root = find_git_toplevel(&cwd);
+    let repo_root = shared::find_git_toplevel(&cwd);
 
     let mut child_env: BTreeMap<String, String> = BTreeMap::new();
     child_env.insert(SESSION_ENV_KEY.into(), session_id.clone());
@@ -1144,7 +1125,9 @@ async fn handle_wrap(
     }
 
     if let Some(ref prefix) = prefix_dir {
-        for (k, v) in build_ephemeral_prefix_vars(prefix, std::env::var_os("PATH").as_deref()) {
+        for (k, v) in
+            shared::build_ephemeral_prefix_vars(prefix, std::env::var_os("PATH").as_deref())
+        {
             child_env.insert(k, v);
         }
     }
@@ -1180,15 +1163,18 @@ async fn handle_wrap(
     let pre_snapshots = if analysis.is_fast_path() {
         Vec::new()
     } else {
-        let snaps = registry.snapshot_for_intents(&scope, &analysis.intents).await;
+        let snaps = registry
+            .snapshot_for_intents(&scope, &analysis.intents)
+            .await;
         if !snaps.is_empty() {
             let _ = record_install_window_pre(&cfg.snapshots_dir(), &session_id, pre_created_at);
         }
         snaps
     };
 
-    let mut command = tokio::process::Command::new(&cmd[0]);
-    command.args(&cmd[1..]);
+    let (prog, args, _used_cgroup) = cgroup::build_wrap_command(&session_id, &cmd, no_cgroup);
+    let mut command = tokio::process::Command::new(&prog);
+    command.args(&args);
     for (k, v) in &child_env {
         command.env(k, v);
     }
@@ -1197,7 +1183,7 @@ async fn handle_wrap(
         Ok(c) => c,
         Err(err) => {
             let _ = ledger.mark_root_status(&session_id, RootStatus::Crashed);
-            return Err(err).with_context(|| format!("failed to spawn `{}`", cmd[0]));
+            return Err(err).with_context(|| format!("failed to spawn `{prog}`"));
         }
     };
 
@@ -1205,10 +1191,13 @@ async fn handle_wrap(
         root.root_pid = Some(pid);
         root.last_seen_at = now_unix_secs();
         let _ = ledger.upsert_root(&root);
+        if let Some(start_time) = shared::get_pid_start_time(pid) {
+            let _ = ledger.set_root_pid_start_time(&session_id, start_time);
+        }
     }
 
-    let status = child.wait().await?;
-    let (final_status, exit_code) = exit_status_to_root_and_code(status);
+    let status = wait_wrap_child_forwarding_signals(&mut child).await?;
+    let (final_status, exit_code) = shared::exit_status_to_root_and_code(status);
     let _ = ledger.mark_root_status(&session_id, final_status);
 
     if !pre_snapshots.is_empty() {
@@ -1219,7 +1208,8 @@ async fn handle_wrap(
             pre_created_at,
             post_at,
         );
-        let _ = record_install_window_post(&cfg.snapshots_dir(), &session_id, pre_created_at, post_at);
+        let _ =
+            record_install_window_post(&cfg.snapshots_dir(), &session_id, pre_created_at, post_at);
 
         let mut findings = registry.diff_snapshots(&pre_snapshots, &scope).await;
         if !findings.is_empty() {
@@ -1238,7 +1228,60 @@ async fn handle_wrap(
     Ok(exit_code)
 }
 
-async fn handle_hook(
+async fn wait_wrap_child_forwarding_signals(
+    child: &mut tokio::process::Child,
+) -> io::Result<std::process::ExitStatus> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigint = signal(SignalKind::interrupt())?;
+        let mut sigterm = signal(SignalKind::terminate())?;
+
+        loop {
+            tokio::select! {
+                res = child.wait() => {
+                    return res;
+                }
+                _ = sigint.recv() => {
+                    if let Some(pid) = child.id()
+                        && let Ok(pid_t) = libc::pid_t::try_from(pid)
+                    {
+                        unsafe {
+                            libc::kill(pid_t, libc::SIGINT);
+                        }
+                    }
+                }
+                _ = sigterm.recv() => {
+                    if let Some(pid) = child.id()
+                        && let Ok(pid_t) = libc::pid_t::try_from(pid)
+                    {
+                        unsafe {
+                            libc::kill(pid_t, libc::SIGTERM);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        child.wait().await
+    }
+}
+
+async fn handle_hook(cfg: &ZerosideConfig, db_path: &Path, agent: AgentKind, event: HookEvent) {
+    if let Err(err) = handle_hook_inner(cfg, db_path, agent, event).await {
+        eprintln!(
+            "zeroside hook warning ({}/{}): {err:#}",
+            agent.as_str(),
+            event.as_str()
+        );
+    }
+    println!("{{}}");
+}
+
+async fn handle_hook_inner(
     cfg: &ZerosideConfig,
     db_path: &Path,
     agent: AgentKind,
@@ -1246,7 +1289,8 @@ async fn handle_hook(
 ) -> Result<()> {
     let mut stdin_raw = String::new();
     let _ = io::stdin().read_to_string(&mut stdin_raw);
-    let input = parse_hook_payload(agent, event, &stdin_raw)?;
+    let input =
+        parse_hook_payload(agent, event, &stdin_raw).context("failed to parse hook stdin JSON")?;
 
     let session_id = input
         .session_id
@@ -1271,22 +1315,26 @@ async fn handle_hook(
             let repo_root = existing
                 .as_ref()
                 .and_then(|r| r.repo_root.clone())
-                .or_else(|| find_git_toplevel(&cwd));
+                .or_else(|| shared::find_git_toplevel(&cwd));
 
-            let (tmp_dir, default_prefix) =
-                ensure_session_dirs(&cfg.sessions_dir(), &session_id, cfg.ephemeral_prefix)?;
+            let (tmp_dir, default_prefix) = shared::ensure_session_dirs(
+                &cfg.sessions_dir(),
+                &session_id,
+                cfg.ephemeral_prefix,
+            )?;
             let prefix_dir = existing
                 .as_ref()
                 .and_then(|r| r.prefix_dir.clone())
                 .or(default_prefix);
 
+            let detected_pid = detect_agent_ancestor_pid(agent, &input.raw);
+            let root_pid = detected_pid.or_else(|| existing.as_ref().and_then(|r| r.root_pid));
             let now = now_unix_secs();
             let root = GcRoot {
                 id: session_id.clone(),
                 kind: RootKind::Session,
                 agent_type: Some(agent.as_str().to_string()),
-                // Never record transient hook wrapper shell ppid().
-                root_pid: None,
+                root_pid,
                 repo_root,
                 worktree_path: None,
                 prefix_dir: prefix_dir.clone(),
@@ -1296,6 +1344,11 @@ async fn handle_hook(
                 ended_at: None,
             };
             ledger.upsert_root(&root)?;
+            if let Some(pid) = root_pid
+                && let Some(start_time) = shared::get_pid_start_time(pid)
+            {
+                let _ = ledger.set_root_pid_start_time(&session_id, start_time);
+            }
 
             if let Ok(env_file) = std::env::var("CLAUDE_ENV_FILE")
                 && !env_file.is_empty()
@@ -1305,17 +1358,18 @@ async fn handle_hook(
                     ("TMPDIR".to_string(), tmp_dir.to_string_lossy().into_owned()),
                 ];
                 if let Some(ref prefix) = prefix_dir {
-                    vars.extend(build_ephemeral_prefix_vars(
+                    vars.extend(shared::build_ephemeral_prefix_vars(
                         prefix,
                         std::env::var_os("PATH").as_deref(),
                     ));
                 }
-                zeroside_adapters::append_env_file(Path::new(&env_file), &vars)?;
+                if let Err(err) = zeroside_adapters::append_env_file(Path::new(&env_file), &vars) {
+                    eprintln!("zeroside hook warning: failed to append CLAUDE_ENV_FILE: {err}");
+                }
             }
         }
         HookEvent::PreToolUse => {
             let Some(cmd) = input.command.as_deref() else {
-                println!("{{}}");
                 return Ok(());
             };
             let analysis = analyze_shell_command(cmd);
@@ -1326,7 +1380,6 @@ async fn handle_hook(
                 "analyzed pre-tool hook command"
             );
             if analysis.is_fast_path() {
-                println!("{{}}");
                 return Ok(());
             }
 
@@ -1338,13 +1391,15 @@ async fn handle_hook(
                 .unwrap_or_else(|| PathBuf::from("."));
 
             if !ledger.touch_root(&session_id)? {
+                let detected_pid = detect_agent_ancestor_pid(agent, &input.raw);
+                let _ = shared::ensure_session_dirs(&cfg.sessions_dir(), &session_id, false)?;
                 let now = now_unix_secs();
                 let root = GcRoot {
                     id: session_id.clone(),
                     kind: RootKind::Session,
                     agent_type: Some(agent.as_str().to_string()),
-                    root_pid: None,
-                    repo_root: find_git_toplevel(&cwd),
+                    root_pid: detected_pid,
+                    repo_root: shared::find_git_toplevel(&cwd),
                     worktree_path: None,
                     prefix_dir: None,
                     status: RootStatus::Active,
@@ -1353,16 +1408,17 @@ async fn handle_hook(
                     ended_at: None,
                 };
                 ledger.upsert_root(&root)?;
+                if let Some(pid) = detected_pid
+                    && let Some(start_time) = shared::get_pid_start_time(pid)
+                {
+                    let _ = ledger.set_root_pid_start_time(&session_id, start_time);
+                }
             }
 
             let root = ledger.get_root(&session_id)?;
             let scope = build_hook_scope(&session_id, &cwd, root.as_ref());
 
-            let registry = ProviderRegistry::with_config_and_overrides(
-        Some(&cfg.providers_dir()),
-        &cfg.watchlist_paths,
-        &cfg.shell_rc_files,
-    );
+            let registry = shared::build_providers(cfg);
             let snapshots = registry
                 .snapshot_for_intents(&scope, &analysis.intents)
                 .await;
@@ -1390,20 +1446,18 @@ async fn handle_hook(
             let _ = ledger.touch_root(&session_id)?;
 
             let snapshots_dir = cfg.snapshots_dir();
-            let Some((snap_path, record)) =
-                find_matching_hook_snapshot(&snapshots_dir, &session_id, input.tool_use_id.as_deref())?
+            let Some((snap_path, record)) = find_matching_hook_snapshot(
+                &snapshots_dir,
+                &session_id,
+                input.tool_use_id.as_deref(),
+            )?
             else {
-                println!("{{}}");
                 return Ok(());
             };
 
             let now = now_unix_secs();
-            let concurrent_window = has_concurrent_install_window(
-                &snapshots_dir,
-                &session_id,
-                record.created_at,
-                now,
-            );
+            let concurrent_window =
+                has_concurrent_install_window(&snapshots_dir, &session_id, record.created_at, now);
             let _ = std::fs::remove_file(&snap_path);
             let _ = record_install_window_post(&snapshots_dir, &session_id, record.created_at, now);
 
@@ -1420,19 +1474,16 @@ async fn handle_hook(
             {
                 scope.prefix_dir = first_before.scope.prefix_dir.clone();
                 if let Some(ref prefix) = scope.prefix_dir {
-                    for (k, v) in
-                        build_ephemeral_prefix_vars(prefix, std::env::var_os("PATH").as_deref())
-                    {
+                    for (k, v) in shared::build_ephemeral_prefix_vars(
+                        prefix,
+                        std::env::var_os("PATH").as_deref(),
+                    ) {
                         scope.env.entry(k).or_insert(v);
                     }
                 }
             }
 
-            let registry = ProviderRegistry::with_config_and_overrides(
-        Some(&cfg.providers_dir()),
-        &cfg.watchlist_paths,
-        &cfg.shell_rc_files,
-    );
+            let registry = shared::build_providers(cfg);
             let mut findings = registry.diff_snapshots(&record.snapshots, &scope).await;
             if !findings.is_empty() {
                 let trigger = input.command.clone().or(record.command.clone());
@@ -1453,14 +1504,13 @@ async fn handle_hook(
         }
     }
 
-    println!("{{}}");
     Ok(())
 }
 
 fn build_hook_scope(session_id: &str, cwd: &Path, root: Option<&GcRoot>) -> Scope {
     let repo_root = root
         .and_then(|r| r.repo_root.clone())
-        .or_else(|| find_git_toplevel(cwd));
+        .or_else(|| shared::find_git_toplevel(cwd));
     let worktree_path = root.and_then(|r| r.worktree_path.clone());
     let prefix_dir = root.and_then(|r| r.prefix_dir.clone());
 
@@ -1477,7 +1527,9 @@ fn build_hook_scope(session_id: &str, cwd: &Path, root: Option<&GcRoot>) -> Scop
         );
     }
     if let Some(ref prefix) = prefix_dir {
-        for (k, v) in build_ephemeral_prefix_vars(prefix, std::env::var_os("PATH").as_deref()) {
+        for (k, v) in
+            shared::build_ephemeral_prefix_vars(prefix, std::env::var_os("PATH").as_deref())
+        {
             env.insert(k, v);
         }
     }
@@ -1492,24 +1544,6 @@ fn build_hook_scope(session_id: &str, cwd: &Path, root: Option<&GcRoot>) -> Scop
     }
 }
 
-fn sanitize_filename_part(s: &str) -> String {
-    let cleaned: String = s
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
-        "default".to_string()
-    } else {
-        cleaned
-    }
-}
-
 fn write_hook_snapshot_atomic(
     snapshots_dir: &Path,
     session_id: &str,
@@ -1517,10 +1551,10 @@ fn write_hook_snapshot_atomic(
     record: &HookSnapshotRecord,
 ) -> Result<PathBuf> {
     std::fs::create_dir_all(snapshots_dir)?;
-    let sid_part = sanitize_filename_part(session_id);
+    let sid_part = shared::sanitize_filename_part(session_id);
     let key_part = tool_use_id
         .filter(|s| !s.is_empty())
-        .map(sanitize_filename_part)
+        .map(shared::sanitize_filename_part)
         .unwrap_or_else(new_id);
     let final_path = snapshots_dir.join(format!("{sid_part}-{key_part}.json"));
     let tmp_path = snapshots_dir.join(format!(".tmp-{}.json", new_id()));
@@ -1538,9 +1572,12 @@ fn find_matching_hook_snapshot(
     if !snapshots_dir.is_dir() {
         return Ok(None);
     }
-    let sid_part = sanitize_filename_part(session_id);
+    let sid_part = shared::sanitize_filename_part(session_id);
     if let Some(tuid) = tool_use_id.filter(|s| !s.is_empty()) {
-        let exact = snapshots_dir.join(format!("{sid_part}-{}.json", sanitize_filename_part(tuid)));
+        let exact = snapshots_dir.join(format!(
+            "{sid_part}-{}.json",
+            shared::sanitize_filename_part(tuid)
+        ));
         if !exact.is_file() {
             return Ok(None);
         }
@@ -1550,11 +1587,20 @@ fn find_matching_hook_snapshot(
     }
 
     let prefix = format!("{sid_part}-");
-    let mut best: Option<(i64, std::time::SystemTime, String, PathBuf, HookSnapshotRecord)> = None;
+    let mut best: Option<(
+        i64,
+        std::time::SystemTime,
+        String,
+        PathBuf,
+        HookSnapshotRecord,
+    )> = None;
     for entry in std::fs::read_dir(snapshots_dir)? {
         let entry = entry?;
         let file_name = entry.file_name().to_string_lossy().into_owned();
-        if file_name.starts_with('.') || !file_name.starts_with(&prefix) || !file_name.ends_with(".json") {
+        if file_name.starts_with('.')
+            || !file_name.starts_with(&prefix)
+            || !file_name.ends_with(".json")
+        {
             continue;
         }
         let path = entry.path();
@@ -1589,7 +1635,10 @@ fn find_matching_hook_snapshot(
 }
 
 fn install_window_marker_path(snapshots_dir: &Path, session_id: &str) -> PathBuf {
-    snapshots_dir.join(format!(".window-{}.json", sanitize_filename_part(session_id)))
+    snapshots_dir.join(format!(
+        ".window-{}.json",
+        shared::sanitize_filename_part(session_id)
+    ))
 }
 
 fn write_install_window_marker_atomic(
@@ -1629,9 +1678,7 @@ fn record_install_window_post(
 ) -> Result<()> {
     let path = install_window_marker_path(snapshots_dir, session_id);
     let existing = read_install_window_marker(&path);
-    let last_pre_at = existing
-        .map(|m| m.last_pre_at)
-        .unwrap_or(before_created_at);
+    let last_pre_at = existing.map(|m| m.last_pre_at).unwrap_or(before_created_at);
     let marker = InstallWindowMarker {
         session_id: session_id.to_string(),
         last_pre_at,
@@ -1695,512 +1742,11 @@ fn has_concurrent_install_window(
     false
 }
 
-fn ensure_session_dirs(
-    sessions_dir: &Path,
-    session_id: &str,
-    ephemeral_prefix: bool,
-) -> Result<(PathBuf, Option<PathBuf>)> {
-    let session_dir = sessions_dir.join(sanitize_filename_part(session_id));
-    let tmp_dir = session_dir.join("tmp");
-    std::fs::create_dir_all(&tmp_dir)?;
-    let prefix_dir = if ephemeral_prefix {
-        let prefix = session_dir.join("prefix");
-        std::fs::create_dir_all(prefix.join("npm").join("bin"))?;
-        std::fs::create_dir_all(prefix.join("cargo").join("bin"))?;
-        std::fs::create_dir_all(prefix.join("uv").join("tools"))?;
-        std::fs::create_dir_all(prefix.join("pnpm"))?;
-        std::fs::create_dir_all(prefix.join("pipx"))?;
-        std::fs::create_dir_all(prefix.join("bin"))?;
-        Some(prefix)
-    } else {
-        None
-    };
-    Ok((tmp_dir, prefix_dir))
-}
-
-fn build_ephemeral_prefix_vars(
-    prefix_dir: &Path,
-    current_path: Option<&OsStr>,
-) -> Vec<(String, String)> {
-    let npm_prefix = prefix_dir.join("npm");
-    let npm_bin = npm_prefix.join("bin");
-    let pnpm_home = prefix_dir.join("pnpm");
-    let cargo_root = prefix_dir.join("cargo");
-    let cargo_bin = cargo_root.join("bin");
-    let uv_tool_dir = prefix_dir.join("uv").join("tools");
-    let pipx_home = prefix_dir.join("pipx");
-    let bin_dir = prefix_dir.join("bin");
-
-    let mut path_entries = vec![npm_bin, cargo_bin, pnpm_home.clone(), bin_dir.clone()];
-    if let Some(existing) = current_path {
-        path_entries.extend(std::env::split_paths(existing));
-    }
-    let joined_path = std::env::join_paths(path_entries)
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
-
-    vec![
-        (
-            "NPM_CONFIG_PREFIX".into(),
-            npm_prefix.to_string_lossy().into_owned(),
-        ),
-        ("PNPM_HOME".into(), pnpm_home.to_string_lossy().into_owned()),
-        (
-            "CARGO_INSTALL_ROOT".into(),
-            cargo_root.to_string_lossy().into_owned(),
-        ),
-        ("GOBIN".into(), bin_dir.to_string_lossy().into_owned()),
-        (
-            "UV_TOOL_DIR".into(),
-            uv_tool_dir.to_string_lossy().into_owned(),
-        ),
-        (
-            "UV_TOOL_BIN_DIR".into(),
-            bin_dir.to_string_lossy().into_owned(),
-        ),
-        ("PIPX_HOME".into(), pipx_home.to_string_lossy().into_owned()),
-        (
-            "PIPX_BIN_DIR".into(),
-            bin_dir.to_string_lossy().into_owned(),
-        ),
-        (
-            "XDG_BIN_HOME".into(),
-            bin_dir.to_string_lossy().into_owned(),
-        ),
-        ("PATH".into(), joined_path),
-    ]
-}
-
-fn find_git_toplevel(dir: &Path) -> Option<PathBuf> {
-    if !dir.is_dir() {
-        return None;
-    }
-    let out = std::process::Command::new("git")
-        .args(["rev-parse", "--show-toplevel"])
-        .current_dir(dir)
-        .env(INTERNAL_ENV_KEY, "1")
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if raw.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(raw))
-    }
-}
-
-fn exit_status_to_root_and_code(status: std::process::ExitStatus) -> (RootStatus, i32) {
-    if let Some(code) = status.code() {
-        (RootStatus::Ended, code)
-    } else {
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::ExitStatusExt;
-            let code = status.signal().map(|s| 128 + s).unwrap_or(1);
-            (RootStatus::Crashed, code)
-        }
-        #[cfg(not(unix))]
-        {
-            (RootStatus::Crashed, 1)
-        }
-    }
-}
-
-fn is_agent_hooks_configured(config_path: &Path) -> bool {
-    let Ok(raw) = std::fs::read_to_string(config_path) else {
-        return false;
-    };
-    raw.contains("zeroside") && raw.contains("hook")
-}
-
 fn resolve_zeroside_bin() -> String {
     std::env::current_exe()
         .ok()
         .and_then(|p| p.to_str().map(ToString::to_string))
         .unwrap_or_else(|| "zeroside".to_string())
-}
-
-pub(crate) fn is_pid_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    let pid_arg = pid.to_string();
-    let output = std::process::Command::new("/bin/kill")
-        .args(["-0", &pid_arg])
-        .env(INTERNAL_ENV_KEY, "1")
-        .output()
-        .or_else(|_| {
-            std::process::Command::new("sh")
-                .args(["-c", "kill -0 \"$1\"", "_", &pid_arg])
-                .env(INTERNAL_ENV_KEY, "1")
-                .output()
-        });
-
-    match output {
-        Ok(out) => {
-            if out.status.success() {
-                return true;
-            }
-            let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
-            // EPERM means the process exists and belongs to another user.
-            stderr.contains("not permitted") || stderr.contains("eperm")
-        }
-        Err(_) => true,
-    }
-}
-
-pub(crate) fn is_pinned_record(rec: &ResourceRecord, pinned_set: &HashSet<String>) -> bool {
-    if pinned_set.contains(&rec.target_key) || pinned_set.contains(&rec.display_name) {
-        return true;
-    }
-    if let Some(target) = rec.rollback_recipe.get("target").and_then(|v| v.as_str())
-        && pinned_set.contains(target)
-    {
-        return true;
-    }
-    false
-}
-
-pub(crate) fn is_stale_missing_resource(rec: &ResourceRecord) -> bool {
-    match rec.kind {
-        ResourceKind::FsEntry | ResourceKind::Cache => {
-            if let Some(path) = rec.rollback_recipe.get("path").and_then(|v| v.as_str()) {
-                return std::fs::symlink_metadata(path).is_err();
-            }
-            false
-        }
-        ResourceKind::Process => {
-            if let Some(pid) = rec.rollback_recipe.get("pid").and_then(|v| v.as_u64()) {
-                return !is_pid_alive(pid as u32);
-            }
-            false
-        }
-        _ => false,
-    }
-}
-
-fn canonicalize_lossy(path: &Path) -> PathBuf {
-    if let Ok(canon) = path.canonicalize() {
-        return canon;
-    }
-    let mut missing_tail = Vec::new();
-    let mut cur = path;
-    while let Some(name) = cur.file_name() {
-        missing_tail.push(name.to_os_string());
-        let Some(parent) = cur.parent() else {
-            break;
-        };
-        if let Ok(canon_parent) = parent.canonicalize() {
-            let mut full = canon_parent;
-            for part in missing_tail.into_iter().rev() {
-                full.push(part);
-            }
-            return full;
-        }
-        cur = parent;
-    }
-    path.to_path_buf()
-}
-
-pub(crate) fn matches_repo_filter(rec: &ResourceRecord, repo_filter: &Path) -> bool {
-    matches_repo_filter_parts(&rec.provider, &rec.rollback_recipe, repo_filter)
-}
-
-pub(crate) fn matches_repo_filter_parts(
-    provider: &str,
-    rollback_recipe: &serde_json::Value,
-    repo_filter: &Path,
-) -> bool {
-    let canonical_repo = canonicalize_lossy(repo_filter);
-    let repo_top = find_git_toplevel(&canonical_repo)
-        .map(|p| canonicalize_lossy(&p))
-        .unwrap_or_else(|| canonical_repo.clone());
-
-    let path_in_repo = |raw: &str| -> bool {
-        let canon = canonicalize_lossy(Path::new(raw));
-        canon.starts_with(&repo_top) || canon.starts_with(&canonical_repo)
-    };
-
-    match provider {
-        "worktree" => {
-            if let Some(wt_repo) = rollback_recipe.get("repo_root").and_then(|v| v.as_str()) {
-                let canon = canonicalize_lossy(Path::new(wt_repo));
-                return canon == repo_top || canon == canonical_repo;
-            }
-            if let Some(wt_path) = rollback_recipe.get("worktree_path").and_then(|v| v.as_str()) {
-                return path_in_repo(wt_path);
-            }
-            false
-        }
-        "temp" => {
-            let entity = rollback_recipe
-                .get("entity")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if matches!(entity, "session_tmp" | "session_prefix") {
-                return false;
-            }
-            if let Some(path) = rollback_recipe.get("path").and_then(|v| v.as_str()) {
-                return path_in_repo(path);
-            }
-            false
-        }
-        "process" => {
-            if let Some(cwd) = rollback_recipe.get("cwd").and_then(|v| v.as_str()) {
-                if path_in_repo(cwd) {
-                    return true;
-                }
-                return is_cwd_in_repo_worktree(Path::new(cwd), &repo_top);
-            }
-            false
-        }
-        "docker" => {
-            let dir = rollback_recipe
-                .get("compose_working_dir")
-                .or_else(|| rollback_recipe.get("working_dir"))
-                .or_else(|| rollback_recipe.get("repo_root"))
-                .and_then(|v| v.as_str());
-            dir.is_some_and(path_in_repo)
-        }
-        _ => false,
-    }
-}
-
-fn is_cwd_in_repo_worktree(cwd: &Path, repo_top: &Path) -> bool {
-    if !cwd.is_dir() {
-        return false;
-    }
-    let Ok(out) = std::process::Command::new("git")
-        .args(["rev-parse", "--git-common-dir"])
-        .current_dir(cwd)
-        .env(INTERNAL_ENV_KEY, "1")
-        .output()
-    else {
-        return false;
-    };
-    if !out.status.success() {
-        return false;
-    }
-    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if raw.is_empty() {
-        return false;
-    }
-    let common_path = PathBuf::from(&raw);
-    let abs_common = if common_path.is_absolute() {
-        common_path
-    } else {
-        cwd.join(common_path)
-    };
-    let canon_common = abs_common.canonicalize().unwrap_or(abs_common);
-    let expected_git_dir = repo_top.join(".git");
-    let canon_expected = expected_git_dir
-        .canonicalize()
-        .unwrap_or(expected_git_dir);
-    canon_common == canon_expected
-}
-
-fn normalize_provider_filters(raw: Vec<String>) -> Vec<String> {
-    raw.into_iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
-fn should_include_persisted_record(
-    rec: &ResourceRecord,
-    pinned_set: &HashSet<String>,
-    provider_filters: &[String],
-    repo_filter: Option<&Path>,
-    include_global: bool,
-) -> bool {
-    if is_pinned_record(rec, pinned_set) {
-        return false;
-    }
-    if !provider_filters.is_empty() && !provider_filters.iter().any(|p| p == &rec.provider) {
-        return false;
-    }
-    if !include_global && rec.provider == "cache" {
-        return false;
-    }
-    if let Some(repo) = repo_filter
-        && !matches_repo_filter(rec, repo)
-    {
-        return false;
-    }
-    !is_stale_missing_resource(rec)
-}
-
-fn record_to_discovered(rec: &ResourceRecord) -> DiscoveredResource {
-    DiscoveredResource {
-        provider: rec.provider.clone(),
-        kind: rec.kind,
-        target_key: rec.target_key.clone(),
-        display_name: rec.display_name.clone(),
-        trigger_cmd: rec.trigger_cmd.clone(),
-        confidence: rec.confidence,
-        risk_level: rec.risk_level,
-        attribution: Attribution::HookDiff,
-        session_id: None,
-        memory_bytes: rec.memory_bytes,
-        disk_bytes: rec.disk_bytes,
-        reason: fallback_reason(rec),
-        rollback_recipe: rec.rollback_recipe.clone(),
-    }
-}
-
-pub(crate) fn fallback_reason(rec: &ResourceRecord) -> String {
-    if let Some(path) = rec
-        .rollback_recipe
-        .get("worktree_path")
-        .and_then(|v| v.as_str())
-    {
-        return format!("worktree at {path}");
-    }
-    if let Some(path) = rec.rollback_recipe.get("path").and_then(|v| v.as_str()) {
-        return format!("path at {path}");
-    }
-    if let Some(pid) = rec.rollback_recipe.get("pid").and_then(|v| v.as_u64()) {
-        return format!("process pid {pid}");
-    }
-    if let Some(runtime) = rec
-        .rollback_recipe
-        .get("runtime")
-        .and_then(|v| v.as_str())
-        && let Some(name) = rec.rollback_recipe.get("name").and_then(|v| v.as_str())
-    {
-        return format!("{runtime} VM `{name}`");
-    }
-    if let Some(target) = rec.rollback_recipe.get("target").and_then(|v| v.as_str()) {
-        return format!("package `{target}` via {}", rec.provider);
-    }
-    rec.target_key.clone()
-}
-
-pub(crate) async fn scan_with_provider_filters(
-    registry: &ProviderRegistry,
-    ctx: &ScanContext,
-    provider_filters: &[String],
-) -> Result<Vec<DiscoveredResource>> {
-    if provider_filters.is_empty() {
-        return registry.scan_filtered(ctx, None).await;
-    }
-    if provider_filters.len() == 1 {
-        return registry
-            .scan_filtered(ctx, Some(provider_filters[0].as_str()))
-            .await;
-    }
-
-    let mut effective_ctx = ctx.clone();
-    let mut seen_providers = HashSet::new();
-    let mut ordered: Vec<&str> = Vec::new();
-    if provider_filters.iter().any(|p| p == "worktree") {
-        seen_providers.insert("worktree");
-        ordered.push("worktree");
-    }
-    for p in provider_filters {
-        if seen_providers.insert(p.as_str()) {
-            ordered.push(p.as_str());
-        }
-    }
-
-    let mut all_results = Vec::new();
-    for prov_id in ordered {
-        let mut items = registry.scan_filtered(&effective_ctx, Some(prov_id)).await?;
-        if prov_id == "worktree" {
-            for item in &items {
-                if item.kind == ResourceKind::Worktree {
-                    effective_ctx
-                        .stale_worktrees
-                        .push(PathBuf::from(&item.target_key));
-                }
-            }
-        }
-        all_results.append(&mut items);
-    }
-
-    all_results.sort_by(|a, b| {
-        b.confidence
-            .cmp(&a.confidence)
-            .then_with(|| b.memory_bytes.cmp(&a.memory_bytes))
-            .then_with(|| b.disk_bytes.cmp(&a.disk_bytes))
-    });
-    Ok(all_results)
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_host_scan(
-    ledger: &Ledger,
-    registry: &ProviderRegistry,
-    cfg: &ZerosideConfig,
-    repo: Option<PathBuf>,
-    explicit_repo: bool,
-    workspace_dirs: Vec<PathBuf>,
-    include_global_roots: bool,
-    provider_filters: &[String],
-) -> Result<Vec<DiscoveredResource>> {
-    let active_session_ids = ledger
-        .list_roots(Some(RootStatus::Active))?
-        .into_iter()
-        .map(|r| r.id)
-        .collect();
-
-    let (mut promoted_targets, promoted_prefix_dirs) = ledger.list_promoted_targets()?;
-    for pinned in &cfg.pinned_targets {
-        promoted_targets.insert(pinned.clone());
-    }
-
-    let repo_filter = if explicit_repo { repo.clone() } else { None };
-    let repo_root = repo.or_else(|| std::env::current_dir().ok());
-    let ctx = ScanContext {
-        repo_root,
-        explicit_repo,
-        active_session_ids,
-        include_global_roots,
-        workspace_dirs,
-        stale_worktrees: Vec::new(),
-        sessions_dir: Some(cfg.sessions_dir()),
-        temp_patterns: cfg.temp_patterns.clone(),
-        watchlist_paths: cfg.watchlist_paths.clone(),
-        shell_rc_files: cfg.shell_rc_files.clone(),
-        promoted_targets,
-        promoted_prefix_dirs,
-    };
-
-    let mut findings = scan_with_provider_filters(registry, &ctx, provider_filters).await?;
-    if let Some(ref repo_path) = repo_filter {
-        findings.retain(|item| {
-            matches_repo_filter_parts(&item.provider, &item.rollback_recipe, repo_path)
-        });
-    }
-    Ok(findings)
-}
-
-pub(crate) fn format_bytes(bytes: u64) -> String {
-    const KB: u64 = 1024;
-    const MB: u64 = 1024 * KB;
-    const GB: u64 = 1024 * MB;
-    if bytes >= GB {
-        format!("{:.1} GB", bytes as f64 / GB as f64)
-    } else if bytes >= MB {
-        format!("{:.1} MB", bytes as f64 / MB as f64)
-    } else if bytes >= KB {
-        format!("{} KB", bytes / KB)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
-fn truncate(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        s.to_string()
-    } else {
-        let head: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-        format!("{head}…")
-    }
 }
 
 fn init_tracing(verbose: bool) {
@@ -2218,7 +1764,6 @@ fn init_tracing(verbose: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zeroside_core::RiskLevel;
 
     struct TestDir(PathBuf);
 
@@ -2267,10 +1812,9 @@ mod tests {
         assert_ne!(p1, p2);
 
         // Matching without tool_use_id picks newest (r2)
-        let (matched_path, matched_rec) =
-            find_matching_hook_snapshot(&snap_dir, "sess-1", None)
-                .unwrap()
-                .unwrap();
+        let (matched_path, matched_rec) = find_matching_hook_snapshot(&snap_dir, "sess-1", None)
+            .unwrap()
+            .unwrap();
         assert_eq!(matched_path, p2);
         assert_eq!(matched_rec.command.as_deref(), Some("brew install fd"));
 
@@ -2295,7 +1839,12 @@ mod tests {
 
         // Concurrent window: none when only sess-1 is present, true when sess-2 has recent snapshot
         // or an overlapping `.window-` marker.
-        assert!(!has_concurrent_install_window(&snap_dir, "sess-1", now - 10, now));
+        assert!(!has_concurrent_install_window(
+            &snap_dir,
+            "sess-1",
+            now - 10,
+            now
+        ));
         let r_other_old = HookSnapshotRecord {
             session_id: "sess-old".into(),
             tool_use_id: Some("t1".into()),
@@ -2304,7 +1853,12 @@ mod tests {
             snapshots: Vec::new(),
         };
         write_hook_snapshot_atomic(&snap_dir, "sess-old", Some("t1"), &r_other_old).unwrap();
-        assert!(!has_concurrent_install_window(&snap_dir, "sess-1", now - 10, now));
+        assert!(!has_concurrent_install_window(
+            &snap_dir,
+            "sess-1",
+            now - 10,
+            now
+        ));
 
         let r_other_recent = HookSnapshotRecord {
             session_id: "sess-2".into(),
@@ -2313,130 +1867,35 @@ mod tests {
             created_at: now - 5,
             snapshots: Vec::new(),
         };
-        let p_other = write_hook_snapshot_atomic(&snap_dir, "sess-2", Some("t2"), &r_other_recent).unwrap();
-        assert!(has_concurrent_install_window(&snap_dir, "sess-1", now - 10, now));
+        let p_other =
+            write_hook_snapshot_atomic(&snap_dir, "sess-2", Some("t2"), &r_other_recent).unwrap();
+        assert!(has_concurrent_install_window(
+            &snap_dir,
+            "sess-1",
+            now - 10,
+            now
+        ));
 
         // Even after sess-2 finishes PostToolUse and deletes its snapshot file, its `.window-`
         // marker with `last_post_at >= sess-1.before_created_at` preserves overlap detection.
         std::fs::remove_file(&p_other).unwrap();
         record_install_window_pre(&snap_dir, "sess-2", now - 5).unwrap();
         record_install_window_post(&snap_dir, "sess-2", now - 5, now - 2).unwrap();
-        assert!(has_concurrent_install_window(&snap_dir, "sess-1", now - 10, now));
+        assert!(has_concurrent_install_window(
+            &snap_dir,
+            "sess-1",
+            now - 10,
+            now
+        ));
 
         // A session that completed BEFORE sess-1 started does NOT trigger false downgrade.
         record_install_window_pre(&snap_dir, "sess-2", now - 30).unwrap();
         record_install_window_post(&snap_dir, "sess-2", now - 30, now - 20).unwrap();
-        assert!(!has_concurrent_install_window(&snap_dir, "sess-1", now - 10, now));
-    }
-
-    #[test]
-    fn is_pid_alive_detects_current_process_and_missing_pid() {
-        assert!(is_pid_alive(std::process::id()));
-        assert!(!is_pid_alive(999_999_999));
-    }
-
-    #[test]
-    fn stale_missing_resource_checks_fs_entry_and_cache() {
-        let tmp = TestDir::new();
-        let existing = tmp.path().join("exists.tmp");
-        std::fs::write(&existing, "ok").unwrap();
-        let missing = tmp.path().join("gone.tmp");
-
-        let make = |kind: ResourceKind, path: &Path| ResourceRecord {
-            id: new_id(),
-            provider: "temp".into(),
-            kind,
-            target_key: path.to_string_lossy().into_owned(),
-            display_name: "item".into(),
-            trigger_cmd: None,
-            confidence: Confidence::High,
-            risk_level: RiskLevel::Low,
-            state: ResourceState::Active,
-            memory_bytes: 0,
-            disk_bytes: 0,
-            rollback_recipe: serde_json::json!({ "path": path }),
-            created_at: 0,
-            updated_at: 0,
-        };
-
-        assert!(!is_stale_missing_resource(&make(ResourceKind::FsEntry, &existing)));
-        assert!(is_stale_missing_resource(&make(ResourceKind::FsEntry, &missing)));
-        assert!(is_stale_missing_resource(&make(ResourceKind::Cache, &missing)));
-    }
-
-    #[test]
-    fn matches_repo_filter_rejects_unrelated_global_and_accepts_repo_scoped() {
-        let tmp = TestDir::new();
-        let repo = tmp.path().join("my-repo");
-        let other_dir = tmp.path().join("other-workspace");
-        let in_repo_sub = repo.join("src");
-        std::fs::create_dir_all(&in_repo_sub).unwrap();
-        std::fs::create_dir_all(&other_dir).unwrap();
-
-        let make_rec = |provider: &str, kind: ResourceKind, recipe: serde_json::Value| ResourceRecord {
-            id: new_id(),
-            provider: provider.into(),
-            kind,
-            target_key: "key".into(),
-            display_name: "item".into(),
-            trigger_cmd: None,
-            confidence: Confidence::High,
-            risk_level: RiskLevel::Low,
-            state: ResourceState::Active,
-            memory_bytes: 0,
-            disk_bytes: 0,
-            rollback_recipe: recipe,
-            created_at: 0,
-            updated_at: 0,
-        };
-
-        // Accepted: worktree for this repo, temp file inside this repo, process with cwd inside this repo, docker compose in repo
-        let wt_ok = make_rec(
-            "worktree",
-            ResourceKind::Worktree,
-            serde_json::json!({ "repo_root": repo, "worktree_path": tmp.path().join("wt-agent") }),
-        );
-        let temp_ok = make_rec(
-            "temp",
-            ResourceKind::FsEntry,
-            serde_json::json!({ "entity": "temp_file", "path": repo.join("scratch.tmp") }),
-        );
-        let proc_ok = make_rec(
-            "process",
-            ResourceKind::Process,
-            serde_json::json!({ "pid": 1234, "cwd": in_repo_sub }),
-        );
-        let docker_ok = make_rec(
-            "docker",
-            ResourceKind::Container,
-            serde_json::json!({ "compose_working_dir": repo }),
-        );
-        assert!(matches_repo_filter(&wt_ok, &repo));
-        assert!(matches_repo_filter(&temp_ok, &repo));
-        assert!(matches_repo_filter(&proc_ok, &repo));
-        assert!(matches_repo_filter(&docker_ok, &repo));
-
-        // Rejected: process outside repo or missing cwd; docker without repo dir; vm, simulator, cache, brew, curl-sh, npm-global
-        let proc_other = make_rec(
-            "process",
-            ResourceKind::Process,
-            serde_json::json!({ "pid": 5678, "cwd": other_dir }),
-        );
-        let proc_no_cwd = make_rec("process", ResourceKind::Process, serde_json::json!({ "pid": 9999 }));
-        let docker_unscoped = make_rec("docker", ResourceKind::Container, serde_json::json!({ "container_id": "abc" }));
-        let vm = make_rec("vm", ResourceKind::Vm, serde_json::json!({ "runtime": "limactl", "name": "default" }));
-        let sim = make_rec("simulator", ResourceKind::Simulator, serde_json::json!({ "udid": "123" }));
-        let cache = make_rec("cache", ResourceKind::Cache, serde_json::json!({ "path": other_dir }));
-        let brew = make_rec("brew", ResourceKind::GlobalPackage, serde_json::json!({ "target": "jq" }));
-        let curl_sh = make_rec("curl-sh", ResourceKind::FsEntry, serde_json::json!({ "entity": "fs_entry", "path": other_dir }));
-        let npm_global = make_rec("npm-global", ResourceKind::GlobalPackage, serde_json::json!({ "target": "tsx" }));
-
-        for bad in [&proc_other, &proc_no_cwd, &docker_unscoped, &vm, &sim, &cache, &brew, &curl_sh, &npm_global] {
-            assert!(
-                !matches_repo_filter(bad, &repo),
-                "expected matches_repo_filter to reject provider `{}`",
-                bad.provider
-            );
-        }
+        assert!(!has_concurrent_install_window(
+            &snap_dir,
+            "sess-1",
+            now - 10,
+            now
+        ));
     }
 }

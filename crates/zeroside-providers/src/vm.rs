@@ -104,9 +104,7 @@ enum ProbeError {
 
 async fn run_probe_cmd(bin: &Path, args: &[&str]) -> std::result::Result<String, ProbeError> {
     let mut cmd = Command::new(bin);
-    cmd.args(args)
-        .env(INTERNAL_ENV_KEY, "1")
-        .kill_on_drop(true);
+    cmd.args(args).env(INTERNAL_ENV_KEY, "1").kill_on_drop(true);
 
     let child_fut = cmd.output();
     match tokio::time::timeout(PROBE_TIMEOUT, child_fut).await {
@@ -135,9 +133,7 @@ async fn run_probe_cmd(bin: &Path, args: &[&str]) -> std::result::Result<String,
 
 async fn run_stop_cmd(bin: &Path, args: &[&str]) -> std::result::Result<(), (ErrorKind, String)> {
     let mut cmd = Command::new(bin);
-    cmd.args(args)
-        .env(INTERNAL_ENV_KEY, "1")
-        .kill_on_drop(true);
+    cmd.args(args).env(INTERNAL_ENV_KEY, "1").kill_on_drop(true);
 
     match tokio::time::timeout(STOP_TIMEOUT, cmd.output()).await {
         Ok(Ok(out)) if out.status.success() => Ok(()),
@@ -154,7 +150,10 @@ async fn run_stop_cmd(bin: &Path, args: &[&str]) -> std::result::Result<(), (Err
             Err((ErrorKind::Other, msg))
         }
         Ok(Err(err)) => Err((err.kind(), err.to_string())),
-        Err(_) => Err((ErrorKind::TimedOut, "vm stop command timed out after 30s".into())),
+        Err(_) => Err((
+            ErrorKind::TimedOut,
+            "vm stop command timed out after 30s".into(),
+        )),
     }
 }
 
@@ -267,11 +266,8 @@ impl ResourceProvider for VmProvider {
                 }
             }
             "orbstack" => {
-                let prefer_orb = res
-                    .rollback_recipe
-                    .get("orb_bin")
-                    .and_then(|v| v.as_str())
-                    == Some("orb");
+                let prefer_orb =
+                    res.rollback_recipe.get("orb_bin").and_then(|v| v.as_str()) == Some("orb");
                 if prefer_orb {
                     let orb = self.resolve_bin("orb");
                     run_stop_cmd(&orb, &["stop", name]).await
@@ -548,10 +544,17 @@ mod tests {
         );
 
         let provider = VmProvider::with_bin_dir(bin_dir);
-        let findings = provider.scan_orphans(&ScanContext::default()).await.unwrap();
+        let findings = provider
+            .scan_orphans(&ScanContext::default())
+            .await
+            .unwrap();
         assert_eq!(findings.len(), 3);
         assert!(findings.iter().all(|f| f.kind == ResourceKind::Vm));
-        assert!(findings.iter().all(|f| f.confidence == Confidence::Heuristic));
+        assert!(
+            findings
+                .iter()
+                .all(|f| f.confidence == Confidence::Heuristic)
+        );
 
         let cleanup_ctx = CleanupContext::new(tmp.path().join("trash"));
 

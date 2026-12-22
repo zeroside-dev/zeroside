@@ -1,0 +1,8 @@
+name = "pnpm-global"
+kind = "global_package"
+risk_level = "low"
+match_commands = ["pnpm add -g", "pnpm install -g", "pnpm add --global", "pnpm i -g"]
+ephemeral_env = { PNPM_HOME = "{prefix}/pnpm" }
+snapshot_cmd = "pnpm list -g --depth=0 --json"
+snapshot_format = "pnpm_json"
+uninstall_cmd = "pnpm remove -g {target}"

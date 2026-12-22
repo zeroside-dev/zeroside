@@ -5,13 +5,17 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use zeroside_ast::CommandIntent;
 use zeroside_core::{
     Attribution, CleanupAction, CleanupMode, CleanupReceipt, Confidence, DiscoveredResource,
     INTERNAL_ENV_KEY, ReceiptStatus, ResourceKind, ResourceRecord, RiskLevel, Scope,
     effective_home_dir, new_id, now_unix_secs,
 };
+
+const GIT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const GIT_MUTATION_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct WorktreeProvider;
 
@@ -35,6 +39,7 @@ struct ParsedWorktree {
     bare: bool,
     detached: bool,
     prunable: bool,
+    locked: bool,
 }
 
 #[derive(Debug, Default)]
@@ -42,6 +47,7 @@ struct WorktreeGitSafety {
     dirty: bool,
     ahead: u64,
     detached: bool,
+    has_upstream: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +75,7 @@ impl ResourceProvider for WorktreeProvider {
         let mut discovered = Vec::new();
         let mut seen_repos: HashSet<PathBuf> = HashSet::new();
         let mut seen_worktrees: HashSet<PathBuf> = HashSet::new();
+        let mut seen_branches: HashSet<(PathBuf, String)> = HashSet::new();
         let mut repo_candidates: Vec<(PathBuf, String, ParsedWorktree)> = Vec::new();
         let proc_snap = std::sync::Arc::new(ProcessCwdSnapshot::capture().ok());
 
@@ -81,6 +88,7 @@ impl ResourceProvider for WorktreeProvider {
                 collect_repo_worktree_candidates(
                     &canonical_repo,
                     &mut seen_worktrees,
+                    &mut seen_branches,
                     &mut discovered,
                     &mut repo_candidates,
                 )?;
@@ -96,6 +104,7 @@ impl ResourceProvider for WorktreeProvider {
                     let _ = collect_repo_worktree_candidates(
                         &canonical_repo,
                         &mut seen_worktrees,
+                        &mut seen_branches,
                         &mut discovered,
                         &mut repo_candidates,
                     );
@@ -119,7 +128,12 @@ impl ResourceProvider for WorktreeProvider {
         for (repo_root, primary_head, wt) in repo_candidates {
             let snap = std::sync::Arc::clone(&proc_snap);
             join_set.spawn_blocking(move || {
-                inspect_repo_worktree_candidate(&repo_root, &primary_head, wt, snap.as_ref().as_ref())
+                inspect_repo_worktree_candidate(
+                    &repo_root,
+                    &primary_head,
+                    wt,
+                    snap.as_ref().as_ref(),
+                )
             });
         }
         while let Some(res) = join_set.join_next().await {
@@ -140,9 +154,7 @@ impl ResourceProvider for WorktreeProvider {
             .worktree_path
             .as_deref()
             .or(scope.repo_root.as_deref())
-            .or_else(|| {
-                (!scope.cwd.as_os_str().is_empty()).then_some(scope.cwd.as_path())
-            });
+            .or_else(|| (!scope.cwd.as_os_str().is_empty()).then_some(scope.cwd.as_path()));
         let Some(start) = start_dir else {
             return Ok(None);
         };
@@ -191,8 +203,7 @@ impl ResourceProvider for WorktreeProvider {
     async fn diff(&self, before: &Snapshot, after: &Snapshot) -> Result<Vec<DiscoveredResource>> {
         let before_payload: WorktreeSnapshotPayload =
             serde_json::from_value(before.payload.clone())?;
-        let after_payload: WorktreeSnapshotPayload =
-            serde_json::from_value(after.payload.clone())?;
+        let after_payload: WorktreeSnapshotPayload = serde_json::from_value(after.payload.clone())?;
 
         let before_paths: HashSet<String> = before_payload
             .worktrees
@@ -213,7 +224,7 @@ impl ResourceProvider for WorktreeProvider {
             }
             let wt_path = PathBuf::from(&wt.path);
             let safety = if wt_path.exists() {
-                inspect_worktree_safety(&wt_path).unwrap_or_default()
+                inspect_worktree_safety_with_base(&wt_path, None).unwrap_or_default()
             } else {
                 WorktreeGitSafety::default()
             };
@@ -273,6 +284,10 @@ impl ResourceProvider for WorktreeProvider {
                 error_message: None,
                 executed_at: now_unix_secs(),
             });
+        }
+
+        if res.rollback_recipe.get("entity").and_then(|v| v.as_str()) == Some("git_branch") {
+            return cleanup_git_branch(&receipt_id, res, mode);
         }
 
         let wt_path = res
@@ -384,8 +399,15 @@ impl ResourceProvider for WorktreeProvider {
         }
 
         // Case 2: Re-run live Git Safety Gate right before removal.
-        let safety = inspect_worktree_safety(&wt_path)?;
-        if (safety.dirty || safety.ahead > 0) && mode != CleanupMode::Force {
+        let primary_base = repo_root.as_deref().and_then(git_primary_branch_or_head);
+        let safety = inspect_worktree_safety_with_base(&wt_path, primary_base.as_deref())?;
+        let locked = res
+            .rollback_recipe
+            .get("locked")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || is_worktree_locked(repo_root.as_deref(), &wt_path);
+        if (safety.dirty || safety.ahead > 0 || locked) && mode != CleanupMode::Force {
             return Ok(CleanupReceipt {
                 id: receipt_id,
                 resource_id: res.id.clone(),
@@ -394,10 +416,11 @@ impl ResourceProvider for WorktreeProvider {
                 undo_recipe: None,
                 status: ReceiptStatus::Failed,
                 error_message: Some(format!(
-                    "git safety gate refused removal of {}: dirty={}, ahead={}; pass --force to override",
+                    "git safety gate refused removal of {}: dirty={}, ahead={}, locked={}; pass --force to override",
                     wt_path.display(),
                     safety.dirty,
-                    safety.ahead
+                    safety.ahead,
+                    locked
                 )),
                 executed_at: now_unix_secs(),
             });
@@ -443,8 +466,11 @@ impl ResourceProvider for WorktreeProvider {
             res.rollback_recipe.clone(),
         ) {
             let bundle_str = bundle_path.to_string_lossy().into_owned();
-            if let Ok(out) = git_cmd(&wt_path, &["bundle", "create", &bundle_str, "HEAD"])
-                && out.status.success()
+            if let Ok(out) = git_cmd_with_timeout(
+                &wt_path,
+                &["bundle", "create", &bundle_str, "HEAD"],
+                GIT_MUTATION_TIMEOUT,
+            ) && out.status.success()
             {
                 trash_path = Some(entry_dir);
                 undo_recipe = Some(serde_json::json!({
@@ -463,7 +489,7 @@ impl ResourceProvider for WorktreeProvider {
             vec!["worktree", "remove", &wt_str]
         };
 
-        let out = git_cmd(&repo_root, &remove_args)?;
+        let out = git_cmd_with_timeout(&repo_root, &remove_args, GIT_MUTATION_TIMEOUT)?;
         let (status, err) = if out.status.success() {
             (ReceiptStatus::Success, None)
         } else {
@@ -486,11 +512,13 @@ impl ResourceProvider for WorktreeProvider {
     }
 }
 
-/// Fast Phase-1 worktree collector: records missing/prunable entries immediately and filters out
-/// active non-agent user feature worktrees before expensive `git status` runs in parallel.
+/// Fast Phase-1 worktree collector: records missing/prunable entries immediately, discovers
+/// orphaned `agent/*` local branches, and filters out active non-agent user feature worktrees
+/// before expensive `git status` runs in parallel.
 fn collect_repo_worktree_candidates(
     repo_root: &Path,
     seen_worktrees: &mut HashSet<PathBuf>,
+    seen_branches: &mut HashSet<(PathBuf, String)>,
     discovered: &mut Vec<DiscoveredResource>,
     candidates: &mut Vec<(PathBuf, String, ParsedWorktree)>,
 ) -> Result<()> {
@@ -500,7 +528,7 @@ fn collect_repo_worktree_candidates(
     }
 
     let worktrees = parse_porcelain(&String::from_utf8_lossy(&output.stdout));
-    if worktrees.len() <= 1 {
+    if worktrees.is_empty() {
         return Ok(());
     }
 
@@ -510,6 +538,26 @@ fn collect_repo_worktree_candidates(
         .or(worktrees[0].head.as_deref())
         .unwrap_or("HEAD")
         .to_string();
+
+    let mut checked_out_branches: HashSet<String> = HashSet::new();
+    for wt in &worktrees {
+        if let Some(ref b) = wt.branch {
+            let short = b.strip_prefix("refs/heads/").unwrap_or(b);
+            checked_out_branches.insert(short.to_string());
+        }
+    }
+
+    collect_orphaned_agent_branches(
+        repo_root,
+        &primary_head,
+        &checked_out_branches,
+        seen_branches,
+        discovered,
+    );
+
+    if worktrees.len() <= 1 {
+        return Ok(());
+    }
 
     for wt in worktrees.into_iter().skip(1) {
         if wt.bare {
@@ -552,7 +600,7 @@ fn collect_repo_worktree_candidates(
             .unwrap_or("HEAD");
         let merged = is_ancestor(repo_root, wt_ref, &primary_head);
         let agent_named = is_agent_branch_or_path(&wt.path, wt.branch.as_deref());
-        if !merged && !agent_named && !wt.detached {
+        if !merged && !agent_named && !wt.detached && !wt.locked {
             continue;
         }
 
@@ -560,6 +608,204 @@ fn collect_repo_worktree_candidates(
     }
 
     Ok(())
+}
+
+fn collect_orphaned_agent_branches(
+    repo_root: &Path,
+    primary_head: &str,
+    checked_out_branches: &HashSet<String>,
+    seen_branches: &mut HashSet<(PathBuf, String)>,
+    discovered: &mut Vec<DiscoveredResource>,
+) {
+    let Ok(out) = git_cmd(
+        repo_root,
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)%09%(objectname)",
+            "refs/heads/agent/",
+        ],
+    ) else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+
+    let primary_short = primary_head
+        .strip_prefix("refs/heads/")
+        .unwrap_or(primary_head);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, '\t');
+        let Some(branch) = parts.next().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let sha = parts.next().unwrap_or("");
+        if branch == primary_short || checked_out_branches.contains(branch) {
+            continue;
+        }
+        if !seen_branches.insert((repo_root.to_path_buf(), branch.to_string())) {
+            continue;
+        }
+
+        let full_ref = format!("refs/heads/{branch}");
+        let merged = is_ancestor(repo_root, &full_ref, primary_head);
+        let (risk_level, reason) = if merged {
+            (
+                RiskLevel::Medium,
+                format!("orphaned merged branch `{branch}` (not checked out in any worktree)"),
+            )
+        } else {
+            (
+                RiskLevel::High,
+                format!("orphaned unmerged branch `{branch}` protected by git safety gate"),
+            )
+        };
+
+        discovered.push(DiscoveredResource {
+            provider: "worktree".into(),
+            kind: ResourceKind::GitBranch,
+            target_key: format!("branch:{}:{branch}", repo_root.display()),
+            display_name: branch.to_string(),
+            trigger_cmd: None,
+            confidence: Confidence::High,
+            risk_level,
+            attribution: Attribution::Heuristic,
+            session_id: None,
+            memory_bytes: 0,
+            disk_bytes: 0,
+            reason,
+            rollback_recipe: serde_json::json!({
+                "entity": "git_branch",
+                "repo_root": repo_root,
+                "branch": branch,
+                "head": sha,
+                "merged": merged,
+            }),
+        });
+    }
+}
+
+fn cleanup_git_branch(
+    receipt_id: &str,
+    res: &ResourceRecord,
+    mode: CleanupMode,
+) -> Result<CleanupReceipt> {
+    let repo_root = res
+        .rollback_recipe
+        .get("repo_root")
+        .and_then(|v| v.as_str())
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow::anyhow!("git_branch rollback_recipe missing `repo_root`"))?;
+    let branch = res
+        .rollback_recipe
+        .get("branch")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("git_branch rollback_recipe missing `branch`"))?;
+
+    if !repo_root.is_dir() {
+        return Ok(CleanupReceipt {
+            id: receipt_id.to_string(),
+            resource_id: res.id.clone(),
+            action: CleanupAction::WorktreeRemove,
+            trash_path: None,
+            undo_recipe: None,
+            status: ReceiptStatus::Success,
+            error_message: None,
+            executed_at: now_unix_secs(),
+        });
+    }
+
+    let full_ref = format!("refs/heads/{branch}");
+    let exists = git_cmd(&repo_root, &["show-ref", "--verify", "--quiet", &full_ref])
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !exists {
+        return Ok(CleanupReceipt {
+            id: receipt_id.to_string(),
+            resource_id: res.id.clone(),
+            action: CleanupAction::WorktreeRemove,
+            trash_path: None,
+            undo_recipe: None,
+            status: ReceiptStatus::Success,
+            error_message: None,
+            executed_at: now_unix_secs(),
+        });
+    }
+
+    if let Ok(out) = git_cmd(&repo_root, &["worktree", "list", "--porcelain"])
+        && out.status.success()
+    {
+        let checked_out = parse_porcelain(&String::from_utf8_lossy(&out.stdout))
+            .into_iter()
+            .any(|wt| {
+                wt.branch
+                    .as_deref()
+                    .map(|b| b.strip_prefix("refs/heads/").unwrap_or(b))
+                    == Some(branch)
+            });
+        if checked_out {
+            return Ok(CleanupReceipt {
+                id: receipt_id.to_string(),
+                resource_id: res.id.clone(),
+                action: CleanupAction::WorktreeRemove,
+                trash_path: None,
+                undo_recipe: None,
+                status: ReceiptStatus::Failed,
+                error_message: Some(format!(
+                    "refusing to delete branch `{branch}`: currently checked out in a worktree"
+                )),
+                executed_at: now_unix_secs(),
+            });
+        }
+    }
+
+    let primary_head = git_primary_branch_or_head(&repo_root).unwrap_or_else(|| "HEAD".into());
+    let merged = is_ancestor(&repo_root, &full_ref, &primary_head);
+    if !merged && mode != CleanupMode::Force {
+        return Ok(CleanupReceipt {
+            id: receipt_id.to_string(),
+            resource_id: res.id.clone(),
+            action: CleanupAction::WorktreeRemove,
+            trash_path: None,
+            undo_recipe: None,
+            status: ReceiptStatus::Failed,
+            error_message: Some(format!(
+                "git safety gate refused deletion of unmerged branch `{branch}`; pass --force to override"
+            )),
+            executed_at: now_unix_secs(),
+        });
+    }
+
+    let flag = if mode == CleanupMode::Force {
+        "-D"
+    } else {
+        "-d"
+    };
+    let out = git_cmd(&repo_root, &["branch", flag, branch])?;
+    let (status, error_message) = if out.status.success() {
+        (ReceiptStatus::Success, None)
+    } else {
+        (
+            ReceiptStatus::Failed,
+            Some(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+        )
+    };
+
+    Ok(CleanupReceipt {
+        id: receipt_id.to_string(),
+        resource_id: res.id.clone(),
+        action: CleanupAction::WorktreeRemove,
+        trash_path: None,
+        undo_recipe: None,
+        status,
+        error_message,
+        executed_at: now_unix_secs(),
+    })
 }
 
 fn inspect_repo_worktree_candidate(
@@ -576,49 +822,51 @@ fn inspect_repo_worktree_candidate(
         .unwrap_or("HEAD");
     let merged = is_ancestor(repo_root, wt_ref, primary_head);
     let agent_named = is_agent_branch_or_path(&wt.path, wt.branch.as_deref());
-    let safety = inspect_worktree_safety(&wt.path).ok()?;
-    let linked = proc_snap
-        .map(|s| s.under_dir(&wt.path))
-        .unwrap_or_default();
+    let safety = inspect_worktree_safety_with_base(&wt.path, Some(primary_head)).ok()?;
+    let linked = proc_snap.map(|s| s.under_dir(&wt.path)).unwrap_or_default();
     let linked_mem: u64 = linked.iter().map(|p| p.memory_bytes).sum();
     let linked_pids: Vec<serde_json::Value> = linked
         .iter()
         .map(|p| serde_json::json!({ "pid": p.pid, "start_time": p.start_time, "name": p.name }))
         .collect();
 
-    let (confidence, risk_level, mut reason) = if !safety.dirty && safety.ahead == 0 && merged {
-        (
-            Confidence::High,
-            RiskLevel::Medium,
-            "clean worktree already merged into primary branch".to_string(),
-        )
-    } else if agent_named || wt.detached || safety.detached {
-        if safety.dirty || safety.ahead > 0 {
-            let mut flags = Vec::new();
-            if safety.dirty {
-                flags.push("uncommitted changes");
-            }
-            if safety.ahead > 0 {
-                flags.push("unpushed commits");
-            }
+    let (confidence, risk_level, mut reason) =
+        if !safety.dirty && safety.ahead == 0 && !wt.locked && merged {
             (
-                Confidence::Heuristic,
-                RiskLevel::High,
-                format!(
-                    "agent/detached worktree protected by git safety gate ({})",
-                    flags.join(", ")
-                ),
-            )
-        } else {
-            (
-                Confidence::Heuristic,
+                Confidence::High,
                 RiskLevel::Medium,
-                "clean agent/detached worktree".to_string(),
+                "clean worktree already merged into primary branch".to_string(),
             )
-        }
-    } else {
-        return None;
-    };
+        } else if wt.locked || agent_named || wt.detached || safety.detached {
+            if safety.dirty || safety.ahead > 0 || wt.locked {
+                let mut flags = Vec::new();
+                if safety.dirty {
+                    flags.push("uncommitted changes");
+                }
+                if safety.ahead > 0 {
+                    flags.push("unpushed commits");
+                }
+                if wt.locked {
+                    flags.push("locked");
+                }
+                (
+                    Confidence::Heuristic,
+                    RiskLevel::High,
+                    format!(
+                        "worktree protected by git safety gate ({})",
+                        flags.join(", ")
+                    ),
+                )
+            } else {
+                (
+                    Confidence::Heuristic,
+                    RiskLevel::Medium,
+                    "clean agent/detached worktree".to_string(),
+                )
+            }
+        } else {
+            return None;
+        };
 
     if !linked.is_empty() {
         reason.push_str(&format!("; {} linked process(es)", linked.len()));
@@ -643,6 +891,7 @@ fn inspect_repo_worktree_candidate(
             "worktree_path": canonical_wt,
             "branch": wt.branch,
             "prunable": false,
+            "locked": wt.locked,
             "dirty": safety.dirty,
             "ahead": safety.ahead,
             "merged": merged,
@@ -652,7 +901,6 @@ fn inspect_repo_worktree_candidate(
 }
 
 impl WorktreeProvider {
-
     /// Scans global agent worktree directories (e.g. `~/.codex/worktrees`, `~/.t3/worktrees`)
     /// for empty leftover shells and unlinked/stale nested checkouts.
     fn scan_agent_graveyard(
@@ -724,24 +972,31 @@ impl WorktreeProvider {
                 if !seen_worktrees.insert(checkout.clone()) {
                     continue;
                 }
-                let Ok(safety) = inspect_worktree_safety(&checkout) else {
+                let branch = git_current_branch(&checkout);
+                let parent_repo = git_common_repo_root(&checkout);
+                let parent_primary = parent_repo.as_deref().and_then(git_primary_branch_or_head);
+                let Ok(safety) =
+                    inspect_worktree_safety_with_base(&checkout, parent_primary.as_deref())
+                else {
                     continue;
                 };
+                let locked = is_worktree_locked(parent_repo.as_deref(), &checkout);
                 let linked = proc_snap
                     .map(|s| s.under_dir(&checkout))
                     .unwrap_or_default();
                 let linked_mem: u64 = linked.iter().map(|p| p.memory_bytes).sum();
                 let disk_bytes = estimate_dir_size_bounded(&checkout, 50_000);
-                let branch = git_current_branch(&checkout);
-                let parent_repo = git_common_repo_root(&checkout);
 
-                let (risk_level, mut reason) = if safety.dirty || safety.ahead > 0 {
+                let (risk_level, mut reason) = if safety.dirty || safety.ahead > 0 || locked {
                     let mut flags = Vec::new();
                     if safety.dirty {
                         flags.push("uncommitted changes");
                     }
                     if safety.ahead > 0 {
                         flags.push("unpushed commits");
+                    }
+                    if locked {
+                        flags.push("locked");
                     }
                     (
                         RiskLevel::High,
@@ -788,6 +1043,7 @@ impl WorktreeProvider {
                         "worktree_path": checkout,
                         "branch": branch,
                         "prunable": false,
+                        "locked": locked,
                         "dirty": safety.dirty,
                         "ahead": safety.ahead,
                         "agent": agent_label,
@@ -884,12 +1140,123 @@ fn is_empty_agent_shell(dir: &Path) -> bool {
 }
 
 fn git_cmd(cwd: &Path, args: &[&str]) -> Result<std::process::Output> {
-    let out = Command::new("git")
+    git_cmd_with_timeout(cwd, args, GIT_PROBE_TIMEOUT)
+}
+
+fn git_cmd_with_timeout(
+    cwd: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<std::process::Output> {
+    use std::io::Read;
+
+    let mut child = Command::new("git")
         .args(args)
         .current_dir(cwd)
         .env(INTERNAL_ENV_KEY, "1")
-        .output()?;
-    Ok(out)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let mut child_stdout = child.stdout.take();
+    let mut child_stderr = child.stderr.take();
+
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
+    let mut exit_status: Option<std::process::ExitStatus> = None;
+    let mut timed_out = false;
+
+    std::thread::scope(|scope| {
+        let out_handle = scope.spawn(|| {
+            let mut buf = Vec::new();
+            if let Some(ref mut r) = child_stdout {
+                let _ = r.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let err_handle = scope.spawn(|| {
+            let mut buf = Vec::new();
+            if let Some(ref mut r) = child_stderr {
+                let _ = r.read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    exit_status = Some(status);
+                    break;
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        timed_out = true;
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => break,
+            }
+        }
+
+        stdout_buf = out_handle.join().unwrap_or_default();
+        stderr_buf = err_handle.join().unwrap_or_default();
+    });
+
+    if timed_out {
+        bail!("git {:?} timed out after {:?}", args, timeout);
+    }
+
+    let status = exit_status.ok_or_else(|| anyhow::anyhow!("failed waiting for git {:?}", args))?;
+    Ok(std::process::Output {
+        status,
+        stdout: stdout_buf,
+        stderr: stderr_buf,
+    })
+}
+
+fn git_primary_branch_or_head(repo_root: &Path) -> Option<String> {
+    let out = git_cmd(repo_root, &["worktree", "list", "--porcelain"]).ok()?;
+    if out.status.success() {
+        let worktrees = parse_porcelain(&String::from_utf8_lossy(&out.stdout));
+        if let Some(first) = worktrees.first() {
+            if let Some(ref branch) = first.branch {
+                return Some(branch.clone());
+            }
+            if let Some(ref head) = first.head {
+                return Some(head.clone());
+            }
+        }
+    }
+    git_current_branch(repo_root)
+        .map(|b| format!("refs/heads/{b}"))
+        .or_else(|| Some("HEAD".to_string()))
+}
+
+fn is_worktree_locked(repo_root: Option<&Path>, wt_path: &Path) -> bool {
+    let Some(repo) = repo_root else {
+        return false;
+    };
+    let Ok(out) = git_cmd(repo, &["worktree", "list", "--porcelain"]) else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let target_canon = wt_path
+        .canonicalize()
+        .unwrap_or_else(|_| wt_path.to_path_buf());
+    parse_porcelain(&String::from_utf8_lossy(&out.stdout))
+        .into_iter()
+        .any(|wt| {
+            let p = wt.path.canonicalize().unwrap_or(wt.path);
+            p == target_canon && wt.locked
+        })
 }
 
 fn git_toplevel(dir: &Path) -> Option<PathBuf> {
@@ -938,7 +1305,10 @@ fn git_common_repo_root(checkout: &Path) -> Option<PathBuf> {
     }
 }
 
-fn inspect_worktree_safety(wt_path: &Path) -> Result<WorktreeGitSafety> {
+fn inspect_worktree_safety_with_base(
+    wt_path: &Path,
+    base_ref: Option<&str>,
+) -> Result<WorktreeGitSafety> {
     let out = git_cmd(wt_path, &["status", "--porcelain=v2", "-b"])?;
     if !out.status.success() {
         bail!(
@@ -947,9 +1317,49 @@ fn inspect_worktree_safety(wt_path: &Path) -> Result<WorktreeGitSafety> {
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    Ok(parse_status_porcelain_v2(&String::from_utf8_lossy(
-        &out.stdout,
-    )))
+    let mut safety = parse_status_porcelain_v2(&String::from_utf8_lossy(&out.stdout));
+    if !safety.has_upstream && safety.ahead == 0 {
+        let has_remotes = has_git_remotes(wt_path);
+        let resolved_base = base_ref.map(str::to_string).or_else(|| {
+            git_common_repo_root(wt_path)
+                .as_deref()
+                .and_then(git_primary_branch_or_head)
+        });
+        safety.ahead = match (resolved_base.as_deref(), has_remotes) {
+            (Some(base), true) => git_rev_list_count(
+                wt_path,
+                &["rev-list", "--count", "HEAD", "--not", base, "--remotes"],
+            ),
+            (Some(base), false) => {
+                let range = format!("{base}..HEAD");
+                git_rev_list_count(wt_path, &["rev-list", "--count", &range])
+            }
+            (None, _) => git_rev_list_count(
+                wt_path,
+                &["rev-list", "--count", "HEAD", "--not", "--remotes"],
+            ),
+        };
+    }
+    Ok(safety)
+}
+
+fn has_git_remotes(dir: &Path) -> bool {
+    git_cmd(dir, &["remote"]).ok().is_some_and(|o| {
+        o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty()
+    })
+}
+
+fn git_rev_list_count(dir: &Path, args: &[&str]) -> u64 {
+    git_cmd(dir, args)
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .parse::<u64>()
+                .ok()
+        })
+        .unwrap_or(0)
 }
 
 fn parse_status_porcelain_v2(raw: &str) -> WorktreeGitSafety {
@@ -960,6 +1370,7 @@ fn parse_status_porcelain_v2(raw: &str) -> WorktreeGitSafety {
                 safety.detached = true;
             }
         } else if let Some(ab) = line.strip_prefix("# branch.ab ") {
+            safety.has_upstream = true;
             if let Some(ahead_tok) = ab.split_whitespace().next()
                 && let Some(num) = ahead_tok.strip_prefix('+')
             {
@@ -977,9 +1388,12 @@ fn parse_status_porcelain_v2(raw: &str) -> WorktreeGitSafety {
 }
 
 fn is_ancestor(repo_root: &Path, candidate: &str, target: &str) -> bool {
-    git_cmd(repo_root, &["merge-base", "--is-ancestor", candidate, target])
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    git_cmd(
+        repo_root,
+        &["merge-base", "--is-ancestor", candidate, target],
+    )
+    .map(|o| o.status.success())
+    .unwrap_or(false)
 }
 
 fn is_agent_branch_or_path(path: &Path, branch: Option<&str>) -> bool {
@@ -1082,6 +1496,8 @@ fn parse_porcelain(raw: &str) -> Vec<ParsedWorktree> {
                 wt.detached = true;
             } else if line.starts_with("prunable") {
                 wt.prunable = true;
+            } else if line == "locked" || line.starts_with("locked ") {
+                wt.locked = true;
             }
         }
     }
@@ -1129,13 +1545,25 @@ mod tests {
         let clean_wt = tmp.path().join("wt-merged");
         run_git(
             &repo,
-            &["worktree", "add", "-b", "feat/merged", clean_wt.to_str().unwrap()],
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/merged",
+                clean_wt.to_str().unwrap(),
+            ],
         );
 
         let dirty_wt = tmp.path().join("wt-dirty");
         run_git(
             &repo,
-            &["worktree", "add", "-b", "agent/wip", dirty_wt.to_str().unwrap()],
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "agent/wip",
+                dirty_wt.to_str().unwrap(),
+            ],
         );
         std::fs::write(dirty_wt.join("unsaved.txt"), "important work\n").unwrap();
 
@@ -1243,7 +1671,13 @@ mod tests {
         let new_wt = tmp.path().join("wt-custom");
         run_git(
             &repo,
-            &["worktree", "add", "-b", "feature/custom", new_wt.to_str().unwrap()],
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feature/custom",
+                new_wt.to_str().unwrap(),
+            ],
         );
 
         let after = provider
@@ -1280,5 +1714,230 @@ mod tests {
             created_at: now_unix_secs(),
             updated_at: now_unix_secs(),
         }
+    }
+
+    #[test]
+    fn parses_locked_lines_in_porcelain_output() {
+        let porcelain = "\
+worktree /tmp/repo
+HEAD abc123
+branch refs/heads/main
+
+worktree /tmp/wt-locked
+HEAD def456
+branch refs/heads/agent/locked
+locked
+
+worktree /tmp/wt-locked-reason
+HEAD 111222
+branch refs/heads/feat/keep
+locked on external drive
+";
+        let parsed = parse_porcelain(porcelain);
+        assert_eq!(parsed.len(), 3);
+        assert!(!parsed[0].locked);
+        assert!(parsed[1].locked);
+        assert!(parsed[2].locked);
+    }
+
+    #[tokio::test]
+    async fn detects_unmerged_commits_without_upstream_and_locked_worktrees() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        run_git(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "initial"]);
+
+        // 1. Clean agent worktree with an unmerged local commit and NO upstream configured.
+        let wt_unmerged = tmp.path().join("wt-unmerged");
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "agent/unpushed",
+                wt_unmerged.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(wt_unmerged.join("feature.rs"), "pub fn x() {}\n").unwrap();
+        run_git(&wt_unmerged, &["add", "."]);
+        run_git(&wt_unmerged, &["commit", "-m", "unpushed agent commit"]);
+
+        // 2. Clean merged worktree that is locked.
+        let wt_locked = tmp.path().join("wt-locked");
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/locked-merged",
+                wt_locked.to_str().unwrap(),
+            ],
+        );
+        run_git(&repo, &["worktree", "lock", wt_locked.to_str().unwrap()]);
+
+        let provider = WorktreeProvider::new();
+        let findings = provider
+            .scan_orphans(&ScanContext {
+                repo_root: Some(repo.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let unmerged_canon = wt_unmerged.canonicalize().unwrap();
+        let locked_canon = wt_locked.canonicalize().unwrap();
+
+        let unmerged_item = findings
+            .iter()
+            .find(|f| Path::new(&f.target_key) == unmerged_canon.as_path())
+            .expect("should detect unmerged worktree without upstream");
+        assert_eq!(unmerged_item.risk_level, RiskLevel::High);
+        assert!(unmerged_item.rollback_recipe["ahead"].as_u64().unwrap() >= 1);
+
+        let locked_item = findings
+            .iter()
+            .find(|f| Path::new(&f.target_key) == locked_canon.as_path())
+            .expect("should detect locked worktree as High risk");
+        assert_eq!(locked_item.risk_level, RiskLevel::High);
+        assert_eq!(locked_item.rollback_recipe["locked"].as_bool(), Some(true));
+
+        let cleanup_ctx = CleanupContext::new(tmp.path().join("trash"));
+        let refused_unmerged = provider
+            .cleanup(
+                &to_record(unmerged_item),
+                CleanupMode::SoftTrash,
+                &cleanup_ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(refused_unmerged.status, ReceiptStatus::Failed);
+        assert!(wt_unmerged.exists());
+
+        let refused_locked = provider
+            .cleanup(
+                &to_record(locked_item),
+                CleanupMode::SoftTrash,
+                &cleanup_ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(refused_locked.status, ReceiptStatus::Failed);
+        assert!(wt_locked.exists());
+
+        // Also verify standalone/graveyard checkout with unpushed commits and no upstream.
+        let graveyard = tmp.path().join("graveyard");
+        let standalone = graveyard.join("sess-1/repo");
+        std::fs::create_dir_all(&standalone).unwrap();
+        run_git(&standalone, &["init", "-b", "main"]);
+        std::fs::write(standalone.join("work.txt"), "local commit\n").unwrap();
+        run_git(&standalone, &["add", "."]);
+        run_git(&standalone, &["commit", "-m", "local"]);
+
+        let mut seen = HashSet::new();
+        let mut graveyard_findings = Vec::new();
+        provider
+            .scan_agent_graveyard(
+                "codex",
+                &graveyard,
+                None,
+                &mut seen,
+                &mut graveyard_findings,
+            )
+            .unwrap();
+        assert_eq!(graveyard_findings.len(), 1);
+        assert_eq!(graveyard_findings[0].risk_level, RiskLevel::High);
+    }
+
+    #[tokio::test]
+    async fn scans_and_cleans_orphaned_agent_branches_with_git_safety_gate() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        run_git(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "initial"]);
+
+        // Merged orphaned branch `agent/merged-task`.
+        run_git(&repo, &["branch", "agent/merged-task"]);
+
+        // Unmerged orphaned branch `agent/unmerged-task`.
+        run_git(&repo, &["checkout", "-b", "agent/unmerged-task"]);
+        std::fs::write(repo.join("extra.txt"), "unmerged\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "unmerged branch work"]);
+        run_git(&repo, &["checkout", "main"]);
+
+        // Checked-out `agent/active-wt` in an active worktree -> must NOT be flagged as GitBranch.
+        let active_wt = tmp.path().join("wt-active");
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "agent/active-wt",
+                active_wt.to_str().unwrap(),
+            ],
+        );
+
+        let provider = WorktreeProvider::new();
+        let findings = provider
+            .scan_orphans(&ScanContext {
+                repo_root: Some(repo.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let branches: Vec<&DiscoveredResource> = findings
+            .iter()
+            .filter(|f| f.kind == ResourceKind::GitBranch)
+            .collect();
+        assert_eq!(branches.len(), 2, "got {branches:?}");
+        assert!(!branches.iter().any(|b| b.display_name == "agent/active-wt"));
+
+        let merged_b = branches
+            .iter()
+            .find(|b| b.display_name == "agent/merged-task")
+            .unwrap();
+        assert_eq!(merged_b.confidence, Confidence::High);
+        assert_eq!(merged_b.risk_level, RiskLevel::Medium);
+
+        let unmerged_b = branches
+            .iter()
+            .find(|b| b.display_name == "agent/unmerged-task")
+            .unwrap();
+        assert_eq!(unmerged_b.confidence, Confidence::High);
+        assert_eq!(unmerged_b.risk_level, RiskLevel::High);
+
+        let cleanup_ctx = CleanupContext::new(tmp.path().join("trash"));
+
+        // Safe delete succeeds for merged branch.
+        let rcpt_merged = provider
+            .cleanup(&to_record(merged_b), CleanupMode::SoftTrash, &cleanup_ctx)
+            .await
+            .unwrap();
+        assert_eq!(rcpt_merged.status, ReceiptStatus::Success);
+
+        // Git Safety Gate blocks SoftTrash on unmerged branch, Force deletes it (`git branch -D`).
+        let rcpt_refused = provider
+            .cleanup(&to_record(unmerged_b), CleanupMode::SoftTrash, &cleanup_ctx)
+            .await
+            .unwrap();
+        assert_eq!(rcpt_refused.status, ReceiptStatus::Failed);
+
+        let rcpt_forced = provider
+            .cleanup(&to_record(unmerged_b), CleanupMode::Force, &cleanup_ctx)
+            .await
+            .unwrap();
+        assert_eq!(rcpt_forced.status, ReceiptStatus::Success);
     }
 }

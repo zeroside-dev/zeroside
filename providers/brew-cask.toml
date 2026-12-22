@@ -1,0 +1,7 @@
+name = "brew-cask"
+kind = "global_package"
+risk_level = "medium"
+match_commands = ["brew install --cask", "brew reinstall --cask"]
+snapshot_cmd = "brew list --cask"
+snapshot_format = "lines"
+uninstall_cmd = "brew uninstall --cask {target}"

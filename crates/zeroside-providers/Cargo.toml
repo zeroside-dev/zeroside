@@ -12,6 +12,7 @@ anyhow.workspace = true
 async-trait.workspace = true
 bollard.workspace = true
 dirs.workspace = true
+futures-util.workspace = true
 libc.workspace = true
 listeners.workspace = true
 serde.workspace = true

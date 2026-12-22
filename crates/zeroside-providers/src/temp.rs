@@ -130,11 +130,7 @@ impl ResourceProvider for TempFileProvider {
             }
             CleanupMode::Force => {
                 let ft = meta.file_type();
-                let res_rm = if ft.is_dir() && !ft.is_symlink() {
-                    fs::remove_dir_all(&path)
-                } else {
-                    fs::remove_file(&path)
-                };
+                let res_rm = remove_path_force(&path, ft.is_dir() && !ft.is_symlink());
                 let (status, error_message) = match res_rm {
                     Ok(()) => (ReceiptStatus::Success, None),
                     Err(err) => (ReceiptStatus::Failed, Some(err.to_string())),
@@ -151,6 +147,53 @@ impl ResourceProvider for TempFileProvider {
                 })
             }
             CleanupMode::DryRun => unreachable!(),
+        }
+    }
+}
+
+fn remove_path_force(path: &Path, is_real_dir: bool) -> std::io::Result<()> {
+    let first = if is_real_dir {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    };
+    #[cfg(unix)]
+    if let Err(ref err) = first
+        && err.kind() == std::io::ErrorKind::PermissionDenied
+    {
+        make_tree_writable_unix(path);
+        return if is_real_dir {
+            fs::remove_dir_all(path)
+        } else {
+            fs::remove_file(path)
+        };
+    }
+    first
+}
+
+#[cfg(unix)]
+fn make_tree_writable_unix(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&cur) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            continue;
+        }
+        let mode = meta.permissions().mode();
+        if ft.is_dir() {
+            let _ = fs::set_permissions(&cur, fs::Permissions::from_mode(mode | 0o700));
+            if let Ok(entries) = fs::read_dir(&cur) {
+                for entry in entries.flatten() {
+                    stack.push(entry.path());
+                }
+            }
+        } else {
+            let _ = fs::set_permissions(&cur, fs::Permissions::from_mode(mode | 0o200));
         }
     }
 }
@@ -213,11 +256,7 @@ fn scan_temp_blocking_with_home(
     Ok(discovered)
 }
 
-fn passes_repo_safety_guard(
-    dir: &Path,
-    explicit_repo: bool,
-    canonical_home: &Path,
-) -> bool {
+fn passes_repo_safety_guard(dir: &Path, explicit_repo: bool, canonical_home: &Path) -> bool {
     if dir == Path::new("/") || dir == canonical_home {
         return false;
     }
@@ -290,11 +329,7 @@ fn bytes_to_pathbuf(bytes: &[u8]) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(bytes).as_ref())
 }
 
-fn scan_repo_tree(
-    root: &Path,
-    patterns: &[String],
-    discovered: &mut Vec<DiscoveredResource>,
-) {
+fn scan_repo_tree(root: &Path, patterns: &[String], discovered: &mut Vec<DiscoveredResource>) {
     let tracked = collect_git_tracked(root);
     let mut stack = vec![root.to_path_buf()];
 
@@ -640,26 +675,38 @@ mod tests {
         fs::write(fake_home.join(".tmp/cache.bin"), "x").unwrap();
 
         let canonical_home = fake_home.canonicalize().unwrap();
-        assert!(!passes_repo_safety_guard(&canonical_home, false, &canonical_home));
-        assert!(!passes_repo_safety_guard(&canonical_home, true, &canonical_home));
+        assert!(!passes_repo_safety_guard(
+            &canonical_home,
+            false,
+            &canonical_home
+        ));
+        assert!(!passes_repo_safety_guard(
+            &canonical_home,
+            true,
+            &canonical_home
+        ));
 
         let ctx_implicit = ScanContext {
             repo_root: Some(fake_home.clone()),
             explicit_repo: false,
             ..Default::default()
         };
-        assert!(scan_temp_blocking_with_home(&ctx_implicit, &fake_home)
-            .unwrap()
-            .is_empty());
+        assert!(
+            scan_temp_blocking_with_home(&ctx_implicit, &fake_home)
+                .unwrap()
+                .is_empty()
+        );
 
         let ctx_explicit = ScanContext {
             repo_root: Some(fake_home.clone()),
             explicit_repo: true,
             ..Default::default()
         };
-        assert!(scan_temp_blocking_with_home(&ctx_explicit, &fake_home)
-            .unwrap()
-            .is_empty());
+        assert!(
+            scan_temp_blocking_with_home(&ctx_explicit, &fake_home)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -679,7 +726,11 @@ mod tests {
         run_git(&repo, &["commit", "-m", "initial"]);
 
         // Create untracked temp artifacts AND untracked non-temp file
-        fs::write(repo.join("tmp/scratch.tmp"), "untracked temp inside tracked prefix").unwrap();
+        fs::write(
+            repo.join("tmp/scratch.tmp"),
+            "untracked temp inside tracked prefix",
+        )
+        .unwrap();
         fs::write(repo.join(".tmp/dump.log"), "ephemeral dir").unwrap();
         fs::write(repo.join("agent-debug.tmp"), "top level temp").unwrap();
         fs::write(repo.join("notes.md"), "user untracked non-temp notes").unwrap();
@@ -778,5 +829,50 @@ mod tests {
             !names.contains("session:sess-promoted/prefix"),
             "got {names:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn force_cleanup_removes_readonly_entries_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let ro_dir = tmp.path().join("readonly.tmp");
+        let nested = ro_dir.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        let ro_file = nested.join("locked.txt");
+        fs::write(&ro_file, "immutable").unwrap();
+        fs::set_permissions(&ro_file, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let rec = ResourceRecord {
+            id: new_id(),
+            provider: "temp".into(),
+            kind: ResourceKind::FsEntry,
+            target_key: ro_dir.to_string_lossy().into_owned(),
+            display_name: "readonly.tmp".into(),
+            trigger_cmd: None,
+            confidence: Confidence::High,
+            risk_level: RiskLevel::Low,
+            state: zeroside_core::ResourceState::Active,
+            memory_bytes: 0,
+            disk_bytes: 9,
+            rollback_recipe: serde_json::json!({
+                "entity": "temp_dir",
+                "path": ro_dir,
+            }),
+            created_at: now_unix_secs(),
+            updated_at: now_unix_secs(),
+        };
+
+        let provider = TempFileProvider::new();
+        let cleanup_ctx = CleanupContext::new(tmp.path().join("trash"));
+        let rcpt = provider
+            .cleanup(&rec, CleanupMode::Force, &cleanup_ctx)
+            .await
+            .unwrap();
+        assert_eq!(rcpt.status, ReceiptStatus::Success);
+        assert!(!ro_dir.exists());
     }
 }

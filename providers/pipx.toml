@@ -1,0 +1,8 @@
+name = "pipx"
+kind = "global_package"
+risk_level = "low"
+match_commands = ["pipx install"]
+ephemeral_env = { PIPX_HOME = "{prefix}/pipx", PIPX_BIN_DIR = "{prefix}/bin" }
+snapshot_cmd = "pipx list --short"
+snapshot_format = "pipx_short"
+uninstall_cmd = "pipx uninstall {target}"

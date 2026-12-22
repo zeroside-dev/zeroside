@@ -26,8 +26,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use zeroside_ast::CommandIntent;
 use zeroside_core::{
-    CleanupMode, CleanupReceipt, DiscoveredResource, ResourceKind, ResourceRecord, Scope,
-    TrashManager,
+    CleanupMode, CleanupReceipt, DiscoveredResource, ResourceKind, ResourceRecord, RiskLevel,
+    Scope, TrashManager,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -41,8 +41,11 @@ pub struct ScanContext {
     /// Additional parent directories containing git repositories to scan for stale worktrees.
     pub workspace_dirs: Vec<PathBuf>,
     /// Populated automatically during `scan_filtered` so `ProcessProvider`, `DockerProvider`,
-    /// and `TempFileProvider` can inspect stale/merged/prunable git worktrees.
+    /// and `TempFileProvider` can inspect clean/prunable stale git worktrees.
     pub stale_worktrees: Vec<PathBuf>,
+    /// Populated automatically during `scan_filtered` with `RiskLevel::High` (dirty/unpushed/locked)
+    /// worktrees so `ProcessProvider` and `DockerProvider` never auto-clean resources inside them.
+    pub protected_worktrees: Vec<PathBuf>,
     /// Directory containing per-session `tmp/` and `prefix/` subdirectories.
     pub sessions_dir: Option<PathBuf>,
     /// Patterns for temporary files/directories flagged by `TempFileProvider`.
@@ -169,11 +172,8 @@ impl ProviderRegistry {
             watchlist_paths: Vec::new(),
             track_shell_rc: true,
         });
-        let curl_sh_provider = CurlShProvider::with_overrides(
-            curl_sh_spec,
-            extra_watchlist_paths,
-            shell_rc_files,
-        );
+        let curl_sh_provider =
+            CurlShProvider::with_overrides(curl_sh_spec, extra_watchlist_paths, shell_rc_files);
 
         let mut providers: Vec<Arc<dyn ResourceProvider>> = vec![
             Arc::new(WorktreeProvider::new()),
@@ -219,20 +219,32 @@ impl ProviderRegistry {
         let mut effective_ctx = ctx.clone();
         let mut results = Vec::new();
 
-        // Phase 1: Worktree provider populates `stale_worktrees` for dependent providers.
-        if (provider_filter.is_none() || provider_filter == Some("worktree"))
-            && let Some(wt_provider) = self.get("worktree")
-        {
+        // Phase 1: Worktree provider populates `stale_worktrees` and `protected_worktrees`
+        // for dependent providers (`process`, `docker`, `temp`), even when `provider_filter`
+        // targets one of those dependents without `"worktree"`.
+        let include_worktree_results =
+            provider_filter.is_none() || provider_filter == Some("worktree");
+        let need_worktree_context = include_worktree_results
+            || matches!(provider_filter, Some("process" | "docker" | "temp"));
+
+        if need_worktree_context && let Some(wt_provider) = self.get("worktree") {
             match wt_provider.scan_orphans(&effective_ctx).await {
                 Ok(mut items) => {
                     for item in &items {
                         if item.kind == ResourceKind::Worktree {
-                            effective_ctx
-                                .stale_worktrees
-                                .push(PathBuf::from(&item.target_key));
+                            let path = PathBuf::from(&item.target_key);
+                            if item.risk_level == RiskLevel::High {
+                                if !effective_ctx.protected_worktrees.contains(&path) {
+                                    effective_ctx.protected_worktrees.push(path);
+                                }
+                            } else if !effective_ctx.stale_worktrees.contains(&path) {
+                                effective_ctx.stale_worktrees.push(path);
+                            }
                         }
                     }
-                    results.append(&mut items);
+                    if include_worktree_results {
+                        results.append(&mut items);
+                    }
                 }
                 Err(err) => {
                     tracing::warn!(provider = "worktree", error = %err, "provider scan failed");
@@ -402,9 +414,14 @@ mod tests {
             "cache",
             "curl-sh",
             "brew",
+            "brew-cask",
             "npm-global",
             "uv-tool",
             "cargo-install",
+            "go-install",
+            "pnpm-global",
+            "bun-global",
+            "pipx",
         ] {
             assert!(reg.get(id).is_some(), "missing provider `{id}`");
         }
@@ -440,9 +457,11 @@ uninstall_cmd = "pipx uninstall {target}"
 
         let reg = ProviderRegistry::with_config(Some(tmp.path()));
         assert!(reg.get("pipx").is_some());
-        // Override didn't duplicate `brew`
+        // Override didn't duplicate `brew` or `pipx`
         let brew_count = reg.all().iter().filter(|p| p.id() == "brew").count();
         assert_eq!(brew_count, 1);
+        let pipx_count = reg.all().iter().filter(|p| p.id() == "pipx").count();
+        assert_eq!(pipx_count, 1);
     }
 
     #[tokio::test]
@@ -535,8 +554,11 @@ uninstall_cmd = "pipx uninstall {target}"
 
         let installed_bin = custom_bin.join("custom-agent-cli");
         std::fs::write(&installed_bin, "#!/bin/sh\necho ok\n").unwrap();
-        std::fs::write(&custom_rc, "export BASE=1\nexport AGENT_PATH=\"$HOME/custom-bin\"\n")
-            .unwrap();
+        std::fs::write(
+            &custom_rc,
+            "export BASE=1\nexport AGENT_PATH=\"$HOME/custom-bin\"\n",
+        )
+        .unwrap();
 
         let findings = reg.diff_snapshots(&before, &scope).await;
         assert_eq!(findings.len(), 2);
@@ -574,5 +596,177 @@ uninstall_cmd = "pipx uninstall {target}"
             std::fs::read_to_string(&custom_rc).unwrap(),
             "export BASE=1\n"
         );
+    }
+
+    #[tokio::test]
+    async fn scan_filtered_routes_high_risk_worktree_to_protected_and_elevates_process_risk() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "zeroside-test")
+                .env("GIT_AUTHOR_EMAIL", "test@zeroside.dev")
+                .env("GIT_COMMITTER_NAME", "zeroside-test")
+                .env("GIT_COMMITTER_EMAIL", "test@zeroside.dev")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed", args);
+        };
+
+        run_git(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "initial"]);
+
+        let clean_wt = tmp.path().join("wt-clean");
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/clean",
+                clean_wt.to_str().unwrap(),
+            ],
+        );
+
+        let dirty_wt = tmp.path().join("wt-dirty");
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "agent/dirty",
+                dirty_wt.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(dirty_wt.join("uncommitted.txt"), "wip\n").unwrap();
+
+        struct HelperGuard(std::process::Child);
+        impl Drop for HelperGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let exe = std::env::current_exe().unwrap();
+        let dirty_child = HelperGuard(
+            std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "process::tests::sleep_helper_subprocess",
+                    "--ignored",
+                ])
+                .current_dir(&dirty_wt)
+                .env("ZEROSIDE_TEST_HELPER", "1")
+                .spawn()
+                .unwrap(),
+        );
+        let clean_child = HelperGuard(
+            std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "process::tests::sleep_helper_subprocess",
+                    "--ignored",
+                ])
+                .current_dir(&clean_wt)
+                .env("ZEROSIDE_TEST_HELPER", "1")
+                .spawn()
+                .unwrap(),
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+        let dirty_pid = dirty_child.0.id();
+        let clean_pid = clean_child.0.id();
+
+        let reg = ProviderRegistry::with_defaults();
+        let ctx = ScanContext {
+            repo_root: Some(repo.clone()),
+            explicit_repo: true,
+            ..Default::default()
+        };
+        let findings = reg.scan_filtered(&ctx, None).await.unwrap();
+
+        let dirty_wt_canon = dirty_wt
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let clean_wt_canon = clean_wt
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let dirty_wt_finding = findings
+            .iter()
+            .find(|f| f.kind == ResourceKind::Worktree && f.target_key == dirty_wt_canon)
+            .expect("dirty worktree should be scanned");
+        assert_eq!(dirty_wt_finding.risk_level, RiskLevel::High);
+
+        let clean_wt_finding = findings
+            .iter()
+            .find(|f| f.kind == ResourceKind::Worktree && f.target_key == clean_wt_canon)
+            .expect("clean worktree should be scanned");
+        assert_ne!(clean_wt_finding.risk_level, RiskLevel::High);
+
+        let dirty_proc = findings
+            .iter()
+            .find(|f| {
+                f.kind == ResourceKind::Process
+                    && f.rollback_recipe.get("pid").and_then(|v| v.as_u64())
+                        == Some(u64::from(dirty_pid))
+            })
+            .expect("process in dirty worktree should be detected");
+        assert_eq!(
+            dirty_proc.risk_level,
+            RiskLevel::High,
+            "process inside dirty/protected worktree must be RiskLevel::High, never Low"
+        );
+
+        let clean_proc = findings
+            .iter()
+            .find(|f| {
+                f.kind == ResourceKind::Process
+                    && f.rollback_recipe.get("pid").and_then(|v| v.as_u64())
+                        == Some(u64::from(clean_pid))
+            })
+            .expect("process in clean stale worktree should be detected");
+        assert_eq!(clean_proc.risk_level, RiskLevel::Low);
+
+        // Filtering to `Some("process")` alone must STILL run Phase 1 worktree context
+        // classification so `dirty_pid` stays `RiskLevel::High`, while returning only
+        // `process` items (no `worktree` items).
+        let proc_only_findings = reg.scan_filtered(&ctx, Some("process")).await.unwrap();
+        assert!(
+            proc_only_findings
+                .iter()
+                .all(|f| f.provider == "process" && f.kind == ResourceKind::Process),
+            "expected only process items, got {proc_only_findings:?}"
+        );
+        let dirty_proc_filtered = proc_only_findings
+            .iter()
+            .find(|f| {
+                f.rollback_recipe.get("pid").and_then(|v| v.as_u64()) == Some(u64::from(dirty_pid))
+            })
+            .expect("process in dirty worktree should be detected under process filter");
+        assert_eq!(
+            dirty_proc_filtered.risk_level,
+            RiskLevel::High,
+            "process inside dirty/protected worktree must stay RiskLevel::High under `--provider process`"
+        );
+        let clean_proc_filtered = proc_only_findings
+            .iter()
+            .find(|f| {
+                f.rollback_recipe.get("pid").and_then(|v| v.as_u64()) == Some(u64::from(clean_pid))
+            })
+            .expect("process in clean stale worktree should be detected under process filter");
+        assert_eq!(clean_proc_filtered.risk_level, RiskLevel::Low);
     }
 }

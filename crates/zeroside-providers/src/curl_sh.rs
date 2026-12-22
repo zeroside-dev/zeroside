@@ -22,8 +22,7 @@ const DEFAULT_SHELL_RC_FILES: &[&str] = &[
     "~/.config/fish/config.fish",
 ];
 
-const DEFAULT_WATCHLIST_PATHS: &[&str] =
-    &["~/.local/bin", "/usr/local/bin", "/opt/homebrew/bin"];
+const DEFAULT_WATCHLIST_PATHS: &[&str] = &["~/.local/bin", "/usr/local/bin", "/opt/homebrew/bin"];
 
 /// Provider for unstructured script installers (`curl ... | sh`, `bash install.sh`, `make install`).
 ///
@@ -227,8 +226,7 @@ impl ResourceProvider for CurlShProvider {
     }
 
     async fn diff(&self, before: &Snapshot, after: &Snapshot) -> Result<Vec<DiscoveredResource>> {
-        let before_payload: CurlShSnapshotPayload =
-            serde_json::from_value(before.payload.clone())?;
+        let before_payload: CurlShSnapshotPayload = serde_json::from_value(before.payload.clone())?;
         let after_payload: CurlShSnapshotPayload = serde_json::from_value(after.payload.clone())?;
 
         let session_id = if after.scope.session_id.is_empty() {
@@ -291,11 +289,7 @@ impl ResourceProvider for CurlShProvider {
             for hunk in hunks {
                 let hash = hash_hunk(rc_path, &hunk);
                 let line_count = hunk.added_lines.len();
-                let disk_bytes: u64 = hunk
-                    .added_lines
-                    .iter()
-                    .map(|l| l.len() as u64 + 1)
-                    .sum();
+                let disk_bytes: u64 = hunk.added_lines.iter().map(|l| l.len() as u64 + 1).sum();
                 discovered.push(DiscoveredResource {
                     provider: self.id().into(),
                     kind: ResourceKind::RcHunk,
@@ -311,9 +305,7 @@ impl ResourceProvider for CurlShProvider {
                     session_id: session_id.clone(),
                     memory_bytes: 0,
                     disk_bytes,
-                    reason: format!(
-                        "shell RC block appended to {rc_path} ({line_count} line(s))"
-                    ),
+                    reason: format!("shell RC block appended to {rc_path} ({line_count} line(s))"),
                     rollback_recipe: serde_json::json!({
                         "entity": "rc_hunk",
                         "path": rc_path,
@@ -483,10 +475,7 @@ fn cleanup_rc_hunk(
                 trash_path: None,
                 undo_recipe: None,
                 status: ReceiptStatus::Failed,
-                error_message: Some(format!(
-                    "failed to read {}: {err}",
-                    rc_path.display()
-                )),
+                error_message: Some(format!("failed to read {}: {err}", rc_path.display())),
                 executed_at: now_unix_secs(),
             });
         }
@@ -495,7 +484,8 @@ fn cleanup_rc_hunk(
     let had_trailing_newline = existing.ends_with('\n');
     let mut lines: Vec<String> = existing.lines().map(ToString::to_string).collect();
 
-    let Some(range) = find_hunk_removal_range(&lines, &before_context, &added_lines, &after_context)
+    let Some(range) =
+        find_hunk_removal_range(&lines, &before_context, &added_lines, &after_context)
     else {
         return Ok(CleanupReceipt {
             id: receipt_id.to_string(),
@@ -533,7 +523,7 @@ fn cleanup_rc_hunk(
     if !rendered.is_empty() && had_trailing_newline {
         rendered.push('\n');
     }
-    fs::write(&rc_path, rendered)?;
+    atomic_write_following_symlink(&rc_path, rendered.as_bytes())?;
 
     Ok(CleanupReceipt {
         id: receipt_id.to_string(),
@@ -545,6 +535,49 @@ fn cleanup_rc_hunk(
         error_message: None,
         executed_at: now_unix_secs(),
     })
+}
+
+fn atomic_write_following_symlink(path: &Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+
+    let target = if fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+
+    let existing_perms = fs::metadata(&target).ok().map(|m| m.permissions());
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let tmp_name = format!(
+        ".{}.zeroside.tmp.{}",
+        target.file_name().and_then(|s| s.to_str()).unwrap_or("rc"),
+        new_id()
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        drop(f);
+        if let Some(perms) = existing_perms {
+            let _ = fs::set_permissions(&tmp_path, perms);
+        }
+        fs::rename(&tmp_path, &target)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -662,8 +695,7 @@ fn find_hunk_removal_range(
         if before_context.is_empty() {
             idx == 0
         } else {
-            idx >= before_context.len()
-                && &lines[idx - before_context.len()..idx] == before_context
+            idx >= before_context.len() && &lines[idx - before_context.len()..idx] == before_context
         }
     };
     let matches_after = |idx: usize| -> bool {
@@ -840,11 +872,8 @@ mod tests {
         fs::create_dir_all(&bin_dir).unwrap();
         fs::write(bin_dir.join("keep-tool"), "keep").unwrap();
 
-        let provider = CurlShProvider::with_config(
-            vec!["~/.local/bin".into()],
-            vec!["~/.zshrc".into()],
-            true,
-        );
+        let provider =
+            CurlShProvider::with_config(vec!["~/.local/bin".into()], vec!["~/.zshrc".into()], true);
         let mut scope = Scope {
             session_id: "sess-curl".into(),
             cwd: home.clone(),
@@ -984,8 +1013,86 @@ mod tests {
 
         // Verify hunk 1 can be restored via TrashManager::restore
         let outcome = cleanup_ctx.trash.restore(&rcpt1.id).unwrap();
-        assert!(matches!(outcome, zeroside_core::RestoreOutcome::RestoredRcHunk { .. }));
+        assert!(matches!(
+            outcome,
+            zeroside_core::RestoreOutcome::RestoredRcHunk { .. }
+        ));
         let restored_rc = fs::read_to_string(&zshrc).unwrap();
         assert!(restored_rc.contains("export BUN_INSTALL=\"$HOME/.bun\""));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cleanup_rc_hunk_preserves_permissions_and_follows_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let dotfiles = tmp.path().join("dotfiles");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&dotfiles).unwrap();
+
+        let real_zshrc = dotfiles.join("zshrc");
+        fs::write(&real_zshrc, "export EDITOR=vim\n").unwrap();
+        fs::set_permissions(&real_zshrc, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let symlink_zshrc = home.join(".zshrc");
+        std::os::unix::fs::symlink(&real_zshrc, &symlink_zshrc).unwrap();
+
+        let provider = CurlShProvider::with_config(vec![], vec!["~/.zshrc".into()], true);
+        let mut scope = Scope {
+            session_id: "sess-rc-sym".into(),
+            cwd: home.clone(),
+            ..Default::default()
+        };
+        scope
+            .env
+            .insert("HOME".into(), home.to_string_lossy().into_owned());
+
+        let before = provider
+            .snapshot(&scope, &CommandIntent::ScriptInstall)
+            .await
+            .unwrap()
+            .unwrap();
+
+        fs::write(
+            &real_zshrc,
+            "export EDITOR=vim\nexport ADDED_BY_INSTALLER=1\n",
+        )
+        .unwrap();
+
+        let after = provider
+            .snapshot(&scope, &CommandIntent::ScriptInstall)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let findings = provider.diff(&before, &after).await.unwrap();
+        assert_eq!(findings.len(), 1);
+
+        let cleanup_ctx = CleanupContext::new(tmp.path().join("trash"));
+        let rcpt = provider
+            .cleanup(
+                &to_record(&findings[0]),
+                CleanupMode::SoftTrash,
+                &cleanup_ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rcpt.status, ReceiptStatus::Success);
+
+        // Symlink itself must remain a symlink, target must be reverted, and mode 0o600 preserved.
+        assert!(
+            fs::symlink_metadata(&symlink_zshrc)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_to_string(&real_zshrc).unwrap(),
+            "export EDITOR=vim\n"
+        );
+        let mode = fs::metadata(&real_zshrc).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }

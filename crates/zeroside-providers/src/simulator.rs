@@ -3,14 +3,18 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::process::Command;
+use std::time::Duration;
 use sysinfo::{ProcessRefreshKind, System, UpdateKind};
+use tokio::process::Command;
 use zeroside_ast::CommandIntent;
 use zeroside_core::{
     Attribution, CleanupAction, CleanupMode, CleanupReceipt, Confidence, DiscoveredResource,
     INTERNAL_ENV_KEY, ReceiptStatus, ResourceKind, ResourceRecord, RiskLevel, Scope, new_id,
     now_unix_secs,
 };
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Provider for booted idle iOS Simulators (`xcrun simctl`), running Android Emulators (`adb`),
 /// and idle `adb` fork-server daemons when zero devices are attached.
@@ -60,31 +64,40 @@ struct SimulatorSnapshotPayload {
     android: Vec<RunningAndroidEmu>,
 }
 
-fn probe_booted_ios() -> Vec<BootedIosSim> {
+async fn probe_booted_ios() -> Vec<BootedIosSim> {
     #[cfg(target_os = "macos")]
-    if let Ok(out) = Command::new("xcrun")
-        .args(["simctl", "list", "devices", "booted", "-j"])
-        .env(INTERNAL_ENV_KEY, "1")
-        .output()
-        && out.status.success()
     {
-        return parse_simctl_booted_json(&String::from_utf8_lossy(&out.stdout));
+        let mut cmd = Command::new("xcrun");
+        cmd.args(["simctl", "list", "devices", "booted", "-j"])
+            .env(INTERNAL_ENV_KEY, "1")
+            .kill_on_drop(true);
+        if let Ok(Ok(out)) = tokio::time::timeout(PROBE_TIMEOUT, cmd.output()).await
+            && out.status.success()
+        {
+            return parse_simctl_booted_json(&String::from_utf8_lossy(&out.stdout));
+        }
     }
     Vec::new()
 }
 
-fn probe_running_android() -> (Option<(u32, u64)>, Vec<RunningAndroidEmu>, usize) {
-    if let Some((adb_pid, adb_mem)) = find_running_adb_server()
-        && let Ok(out) = Command::new("adb")
-            .args(["devices", "-l"])
+async fn probe_running_android() -> (Option<(u32, u64)>, Vec<RunningAndroidEmu>, usize) {
+    let adb_server = tokio::task::spawn_blocking(find_running_adb_server)
+        .await
+        .ok()
+        .flatten();
+    if let Some((adb_pid, adb_mem)) = adb_server {
+        let mut cmd = Command::new("adb");
+        cmd.args(["devices", "-l"])
             .env(INTERNAL_ENV_KEY, "1")
-            .output()
-        && out.status.success()
-    {
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let total_attached = count_attached_adb_devices(&stdout);
-        let emus = parse_adb_emulators(&stdout);
-        return (Some((adb_pid, adb_mem)), emus, total_attached);
+            .kill_on_drop(true);
+        if let Ok(Ok(out)) = tokio::time::timeout(PROBE_TIMEOUT, cmd.output()).await
+            && out.status.success()
+        {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let total_attached = count_attached_adb_devices(&stdout);
+            let emus = parse_adb_emulators(&stdout);
+            return (Some((adb_pid, adb_mem)), emus, total_attached);
+        }
     }
     (None, Vec::new(), 0)
 }
@@ -99,7 +112,7 @@ impl ResourceProvider for SimulatorProvider {
         let mut discovered = Vec::new();
 
         // 1. macOS iOS Simulators via `xcrun simctl list devices booted -j`.
-        for sim in probe_booted_ios() {
+        for sim in probe_booted_ios().await {
             discovered.push(DiscoveredResource {
                 provider: self.id().into(),
                 kind: ResourceKind::Simulator,
@@ -123,7 +136,7 @@ impl ResourceProvider for SimulatorProvider {
 
         // 2. Android Emulators + idle `adb` server daemon.
         // Only invoke `adb devices` if an `adb` server is already running (avoid auto-starting `adb`!).
-        let (adb_server, emus, total_attached) = probe_running_android();
+        let (adb_server, emus, total_attached) = probe_running_android().await;
         if let Some((adb_pid, adb_mem)) = adb_server {
             for emu in emus {
                 discovered.push(DiscoveredResource {
@@ -179,8 +192,8 @@ impl ResourceProvider for SimulatorProvider {
         if !matches!(intent, CommandIntent::SimulatorOp) {
             return Ok(None);
         }
-        let ios = probe_booted_ios();
-        let (_, android, _) = probe_running_android();
+        let ios = probe_booted_ios().await;
+        let (_, android, _) = probe_running_android().await;
         let payload = serde_json::to_value(SimulatorSnapshotPayload { ios, android })?;
         Ok(Some(Snapshot {
             provider: self.id().into(),
@@ -196,8 +209,7 @@ impl ResourceProvider for SimulatorProvider {
         let after_payload: SimulatorSnapshotPayload =
             serde_json::from_value(after.payload.clone())?;
 
-        let before_ios: HashSet<String> =
-            before_payload.ios.into_iter().map(|s| s.udid).collect();
+        let before_ios: HashSet<String> = before_payload.ios.into_iter().map(|s| s.udid).collect();
         let before_android: HashSet<String> = before_payload
             .android
             .into_iter()
@@ -299,8 +311,10 @@ impl ResourceProvider for SimulatorProvider {
                     .rollback_recipe
                     .get("udid")
                     .and_then(|v| v.as_str())
-                    .ok_or_else(|| anyhow::anyhow!("missing `udid` in simulator rollback_recipe"))?;
-                run_cleanup_cmd("xcrun", &["simctl", "shutdown", udid])
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("missing `udid` in simulator rollback_recipe")
+                    })?;
+                run_cleanup_cmd("xcrun", &["simctl", "shutdown", udid]).await
             }
             "android" => {
                 let serial = res
@@ -310,9 +324,9 @@ impl ResourceProvider for SimulatorProvider {
                     .ok_or_else(|| {
                         anyhow::anyhow!("missing `serial` in emulator rollback_recipe")
                     })?;
-                run_cleanup_cmd("adb", &["-s", serial, "emu", "kill"])
+                run_cleanup_cmd("adb", &["-s", serial, "emu", "kill"]).await
             }
-            "adb-server" => run_cleanup_cmd("adb", &["kill-server"]),
+            "adb-server" => run_cleanup_cmd("adb", &["kill-server"]).await,
             other => (
                 ReceiptStatus::Failed,
                 Some(format!("unsupported simulator platform `{other}`")),
@@ -332,18 +346,23 @@ impl ResourceProvider for SimulatorProvider {
     }
 }
 
-fn run_cleanup_cmd(bin: &str, args: &[&str]) -> (ReceiptStatus, Option<String>) {
-    match Command::new(bin)
-        .args(args)
-        .env(INTERNAL_ENV_KEY, "1")
-        .output()
-    {
-        Ok(out) if out.status.success() => (ReceiptStatus::Success, None),
-        Ok(out) => (
+async fn run_cleanup_cmd(bin: &str, args: &[&str]) -> (ReceiptStatus, Option<String>) {
+    let mut cmd = Command::new(bin);
+    cmd.args(args).env(INTERNAL_ENV_KEY, "1").kill_on_drop(true);
+    match tokio::time::timeout(CLEANUP_TIMEOUT, cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => (ReceiptStatus::Success, None),
+        Ok(Ok(out)) => (
             ReceiptStatus::Failed,
             Some(String::from_utf8_lossy(&out.stderr).trim().to_string()),
         ),
-        Err(err) => (ReceiptStatus::Failed, Some(err.to_string())),
+        Ok(Err(err)) => (ReceiptStatus::Failed, Some(err.to_string())),
+        Err(_) => (
+            ReceiptStatus::Failed,
+            Some(format!(
+                "{bin} {:?} timed out after {:?}",
+                args, CLEANUP_TIMEOUT
+            )),
+        ),
     }
 }
 
@@ -405,7 +424,10 @@ fn count_attached_adb_devices(raw: &str) -> usize {
             let mut parts = line.split_whitespace();
             matches!(
                 (parts.next(), parts.next()),
-                (Some(_), Some("device" | "unauthorized" | "recovery" | "sideload"))
+                (
+                    Some(_),
+                    Some("device" | "unauthorized" | "recovery" | "sideload")
+                )
             )
         })
         .count()

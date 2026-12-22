@@ -1,0 +1,8 @@
+name = "go-install"
+kind = "global_package"
+risk_level = "low"
+match_commands = ["go install"]
+ephemeral_env = { GOBIN = "{prefix}/bin" }
+snapshot_cmd = 'd="${GOBIN:-}"; if [ -z "$d" ]; then d="$(go env GOBIN 2>/dev/null)"; fi; if [ -z "$d" ]; then gp="$(go env GOPATH 2>/dev/null)"; [ -n "$gp" ] && d="$gp/bin"; fi; [ -n "$d" ] && [ -d "$d" ] && ls -1 "$d" || true'
+snapshot_format = "lines"
+uninstall_cmd = 'd="${GOBIN:-}"; if [ -z "$d" ]; then d="$(go env GOBIN 2>/dev/null)"; fi; if [ -z "$d" ]; then gp="$(go env GOPATH 2>/dev/null)"; [ -n "$gp" ] && d="$gp/bin"; fi; [ -n "$d" ] && [ -d "$d" ] && rm -f "$d"/{target}'

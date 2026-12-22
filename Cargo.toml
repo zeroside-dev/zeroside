@@ -1,0 +1,49 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/zeroside-core",
+    "crates/zeroside-ast",
+    "crates/zeroside-providers",
+    "crates/zeroside-adapters",
+    "crates/zeroside-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+repository = "https://github.com/zeroside-dev/zeroside"
+authors = ["zeroside contributors"]
+
+[workspace.dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+bollard = "0.22"
+brush-parser = "0.5"
+clap = { version = "4.6", features = ["derive", "env"] }
+crossterm = "0.29"
+dirs = "7.0"
+futures-util = "0.3"
+libc = "0.2"
+listeners = "0.6"
+ratatui = "0.30"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sysinfo = "0.40"
+tempfile = "3.27"
+thiserror = "2.0"
+tokio = { version = "1.54", features = ["full"] }
+toml = "1.2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ulid = "3.0"
+
+zeroside-core = { path = "crates/zeroside-core" }
+zeroside-ast = { path = "crates/zeroside-ast" }
+zeroside-providers = { path = "crates/zeroside-providers" }
+zeroside-adapters = { path = "crates/zeroside-adapters" }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

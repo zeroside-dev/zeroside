@@ -1,0 +1,8 @@
+name = "uv-tool"
+kind = "global_package"
+risk_level = "low"
+match_commands = ["uv tool install"]
+ephemeral_env = { UV_TOOL_DIR = "{prefix}/uv/tools", UV_TOOL_BIN_DIR = "{prefix}/bin" }
+snapshot_cmd = "uv tool list"
+snapshot_format = "uv_tool_list"
+uninstall_cmd = "uv tool uninstall {target}"

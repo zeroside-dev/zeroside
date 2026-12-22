@@ -1,0 +1,8 @@
+name = "bun-global"
+kind = "global_package"
+risk_level = "low"
+match_commands = ["bun add -g", "bun install -g", "bun add --global", "bun i -g"]
+ephemeral_env = { BUN_INSTALL = "{prefix}/bun" }
+snapshot_cmd = "bun pm ls -g"
+snapshot_format = "bun_pm_ls"
+uninstall_cmd = "bun remove -g {target}"

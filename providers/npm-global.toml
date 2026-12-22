@@ -1,0 +1,8 @@
+name = "npm-global"
+kind = "global_package"
+risk_level = "low"
+match_commands = ["npm install -g", "npm i -g", "npm install --global"]
+ephemeral_env = { NPM_CONFIG_PREFIX = "{prefix}/npm" }
+snapshot_cmd = "npm list -g --depth=0 --json"
+snapshot_format = "npm_json"
+uninstall_cmd = "npm uninstall -g {target}"

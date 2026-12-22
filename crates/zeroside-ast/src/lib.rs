@@ -73,10 +73,7 @@ fn analyze_shell_command_depth(command: &str, depth: usize) -> CommandAnalysis {
         Err(_) => {
             // Fall back to lightweight token scan if a command uses exotic zsh/non-bash syntax.
             let mut intents = Vec::new();
-            let tokens: Vec<String> = trimmed
-                .split_whitespace()
-                .map(unquote_shell_word)
-                .collect();
+            let tokens: Vec<String> = trimmed.split_whitespace().map(unquote_shell_word).collect();
             classify_simple_tokens(&tokens, &mut intents, depth);
             dedup_intents(&mut intents);
             if intents.is_empty() {
@@ -217,11 +214,7 @@ fn visit_program(program: &ast::Program, intents: &mut Vec<CommandIntent>, depth
     }
 }
 
-fn visit_compound_list(
-    list: &ast::CompoundList,
-    intents: &mut Vec<CommandIntent>,
-    depth: usize,
-) {
+fn visit_compound_list(list: &ast::CompoundList, intents: &mut Vec<CommandIntent>, depth: usize) {
     for item in &list.0 {
         if matches!(item.1, ast::SeparatorOperator::Async) {
             intents.push(CommandIntent::BackgroundProcess);
@@ -246,6 +239,7 @@ fn visit_pipeline(pipeline: &ast::Pipeline, intents: &mut Vec<CommandIntent>, de
             ast::Command::Simple(simple) => {
                 let words = extract_simple_words(simple);
                 classify_simple_tokens(&words, intents, depth);
+                check_simple_process_substitutions(simple, &words, intents);
                 stage_cmds.push(words);
             }
             ast::Command::Compound(compound, _) => {
@@ -263,15 +257,12 @@ fn visit_pipeline(pipeline: &ast::Pipeline, intents: &mut Vec<CommandIntent>, de
             .iter()
             .take(stage_cmds.len() - 1)
             .any(|w| matches!(primary_binary(w), Some("curl" | "wget")));
-        let has_shell_sink = stage_cmds
-            .iter()
-            .skip(1)
-            .any(|w| {
-                matches!(
-                    primary_binary(w),
-                    Some("sh" | "bash" | "zsh" | "fish" | "python" | "python3")
-                )
-            });
+        let has_shell_sink = stage_cmds.iter().skip(1).any(|w| {
+            matches!(
+                primary_binary(w),
+                Some("sh" | "bash" | "zsh" | "fish" | "python" | "python3")
+            )
+        });
         if has_downloader && has_shell_sink {
             intents.push(CommandIntent::ScriptInstall);
         }
@@ -322,6 +313,13 @@ fn visit_compound_command(
 
 fn extract_simple_words(simple: &ast::SimpleCommand) -> Vec<String> {
     let mut words = Vec::new();
+    if let Some(prefix) = &simple.prefix {
+        for item in &prefix.0 {
+            if let ast::CommandPrefixOrSuffixItem::Word(w) = item {
+                words.push(unquote_shell_word(&w.value));
+            }
+        }
+    }
     if let Some(word) = &simple.word_or_name {
         words.push(unquote_shell_word(&word.value));
     }
@@ -335,6 +333,135 @@ fn extract_simple_words(simple: &ast::SimpleCommand) -> Vec<String> {
     words
 }
 
+fn check_simple_process_substitutions(
+    simple: &ast::SimpleCommand,
+    words: &[String],
+    intents: &mut Vec<CommandIntent>,
+) {
+    let is_shell = matches!(
+        primary_binary(words),
+        Some("sh" | "bash" | "zsh" | "dash" | "ksh" | "fish")
+    );
+    if !is_shell {
+        return;
+    }
+
+    let check_items = |items: &[ast::CommandPrefixOrSuffixItem],
+                       intents: &mut Vec<CommandIntent>| {
+        for item in items {
+            match item {
+                ast::CommandPrefixOrSuffixItem::ProcessSubstitution(
+                    ast::ProcessSubstitutionKind::Read,
+                    sub,
+                ) => {
+                    if subshell_contains_downloader(&sub.list) {
+                        intents.push(CommandIntent::ScriptInstall);
+                    }
+                }
+                ast::CommandPrefixOrSuffixItem::IoRedirect(ast::IoRedirect::File(
+                    _,
+                    _,
+                    ast::IoFileRedirectTarget::ProcessSubstitution(
+                        ast::ProcessSubstitutionKind::Read,
+                        sub,
+                    ),
+                )) => {
+                    if subshell_contains_downloader(&sub.list) {
+                        intents.push(CommandIntent::ScriptInstall);
+                    }
+                }
+                ast::CommandPrefixOrSuffixItem::IoRedirect(ast::IoRedirect::File(
+                    _,
+                    _,
+                    ast::IoFileRedirectTarget::Filename(w),
+                )) if is_process_substitution_downloader(&w.value) => {
+                    intents.push(CommandIntent::ScriptInstall);
+                }
+                _ => {}
+            }
+        }
+    };
+
+    if let Some(prefix) = &simple.prefix {
+        check_items(&prefix.0, intents);
+    }
+    if let Some(suffix) = &simple.suffix {
+        check_items(&suffix.0, intents);
+    }
+}
+
+fn subshell_contains_downloader(list: &ast::CompoundList) -> bool {
+    list.0
+        .iter()
+        .any(|item| and_or_contains_downloader(&item.0))
+}
+
+fn and_or_contains_downloader(list: &ast::AndOrList) -> bool {
+    if pipeline_contains_downloader(&list.first) {
+        return true;
+    }
+    list.additional.iter().any(|a| match a {
+        ast::AndOr::And(p) | ast::AndOr::Or(p) => pipeline_contains_downloader(p),
+    })
+}
+
+fn pipeline_contains_downloader(pipeline: &ast::Pipeline) -> bool {
+    pipeline.seq.iter().any(|cmd| match cmd {
+        ast::Command::Simple(simple) => {
+            let words = extract_simple_words(simple);
+            matches!(primary_binary(&words), Some("curl" | "wget"))
+        }
+        ast::Command::Compound(compound, _) => compound_contains_downloader(compound),
+        ast::Command::Function(func) => compound_contains_downloader(&func.body.0),
+    })
+}
+
+fn compound_contains_downloader(cmd: &ast::CompoundCommand) -> bool {
+    match cmd {
+        ast::CompoundCommand::BraceGroup(bg) => subshell_contains_downloader(&bg.list),
+        ast::CompoundCommand::Subshell(ss) => subshell_contains_downloader(&ss.list),
+        ast::CompoundCommand::ForClause(fc) => subshell_contains_downloader(&fc.body.list),
+        ast::CompoundCommand::WhileClause(wc) | ast::CompoundCommand::UntilClause(wc) => {
+            subshell_contains_downloader(&wc.0) || subshell_contains_downloader(&wc.1.list)
+        }
+        ast::CompoundCommand::IfClause(ic) => {
+            subshell_contains_downloader(&ic.condition)
+                || subshell_contains_downloader(&ic.then)
+                || ic.elses.as_ref().is_some_and(|elses| {
+                    elses.iter().any(|c| {
+                        c.condition
+                            .as_ref()
+                            .is_some_and(subshell_contains_downloader)
+                            || subshell_contains_downloader(&c.body)
+                    })
+                })
+        }
+        ast::CompoundCommand::CaseClause(cc) => cc
+            .cases
+            .iter()
+            .any(|item| item.cmd.as_ref().is_some_and(subshell_contains_downloader)),
+        ast::CompoundCommand::ArithmeticForClause(afc) => {
+            subshell_contains_downloader(&afc.body.list)
+        }
+        _ => false,
+    }
+}
+
+fn is_process_substitution_downloader(word: &str) -> bool {
+    let Some(start) = word.find("<(") else {
+        return false;
+    };
+    let inner = &word[start + 2..];
+    let inner_tokens: Vec<String> = inner.split_whitespace().map(unquote_shell_word).collect();
+    matches!(primary_binary(&inner_tokens), Some("curl" | "wget"))
+        || inner
+            .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ';' | '|' | '&'))
+            .any(|tok| {
+                let base = tok.rsplit('/').next().unwrap_or(tok);
+                matches!(base, "curl" | "wget")
+            })
+}
+
 fn primary_binary_index(tokens: &[String]) -> Option<usize> {
     let mut idx = 0;
     while idx < tokens.len() {
@@ -342,8 +469,7 @@ fn primary_binary_index(tokens: &[String]) -> Option<usize> {
         // Skip wrapper commands like `sudo`, `env`, `command`, `time`.
         if matches!(tok, "sudo" | "env" | "command" | "time") {
             idx += 1;
-            while idx < tokens.len()
-                && (tokens[idx].starts_with('-') || tokens[idx].contains('='))
+            while idx < tokens.len() && (tokens[idx].starts_with('-') || tokens[idx].contains('='))
             {
                 idx += 1;
             }
@@ -389,6 +515,10 @@ fn classify_shell_invocation(args: &[&str], intents: &mut Vec<CommandIntent>, de
     let mut seen_c = false;
     let mut seen_s = false;
     let mut after_double_dash = false;
+
+    if args.iter().any(|a| is_process_substitution_downloader(a)) {
+        intents.push(CommandIntent::ScriptInstall);
+    }
 
     while i < args.len() {
         let arg = args[i];
@@ -475,12 +605,25 @@ fn classify_simple_tokens(tokens: &[String], intents: &mut Vec<CommandIntent>, d
             }
         }
         "tmux" | "screen" => {
-            if args.iter().any(|a| matches!(*a, "new" | "new-session" | "-d" | "-dmS")) {
+            if args
+                .iter()
+                .any(|a| matches!(*a, "new" | "new-session" | "-d" | "-dmS"))
+            {
                 intents.push(CommandIntent::BackgroundProcess);
             }
         }
         "brew" => match args.first().copied() {
-            Some("install" | "tap" | "reinstall") => {
+            Some("install" | "reinstall") => {
+                let manager = if args.contains(&"--cask") {
+                    "brew-cask"
+                } else {
+                    "brew"
+                };
+                intents.push(CommandIntent::PkgInstall {
+                    manager: manager.into(),
+                });
+            }
+            Some("tap") => {
                 intents.push(CommandIntent::PkgInstall {
                     manager: "brew".into(),
                 });
@@ -544,10 +687,12 @@ fn classify_simple_tokens(tokens: &[String], intents: &mut Vec<CommandIntent>, d
             }
         }
         "docker" | "podman" | "nerdctl" => {
-            if args
-                .iter()
-                .any(|a| matches!(*a, "run" | "compose" | "up" | "start" | "volume" | "network"))
-            {
+            if args.iter().any(|a| {
+                matches!(
+                    *a,
+                    "run" | "compose" | "up" | "start" | "volume" | "network"
+                )
+            }) {
                 intents.push(CommandIntent::ContainerOp);
             }
         }
@@ -562,7 +707,10 @@ fn classify_simple_tokens(tokens: &[String], intents: &mut Vec<CommandIntent>, d
             }
         }
         "colima" | "orb" | "orbctl" | "limactl" | "emulator" => {
-            if args.iter().any(|a| matches!(*a, "start" | "create" | "boot" | "-avd")) {
+            if args
+                .iter()
+                .any(|a| matches!(*a, "start" | "create" | "boot" | "-avd"))
+            {
                 intents.push(CommandIntent::SimulatorOp);
             }
         }
@@ -655,10 +803,7 @@ mod tests {
             "-lc".into(),
             "brew install ffmpeg".into(),
         ];
-        assert_eq!(
-            extract_command_from_argv(&argv_bash),
-            "brew install ffmpeg"
-        );
+        assert_eq!(extract_command_from_argv(&argv_bash), "brew install ffmpeg");
 
         let argv_zsh = vec!["zsh".into(), "-c".into(), "npm install -g tsx".into()];
         assert_eq!(extract_command_from_argv(&argv_zsh), "npm install -g tsx");
@@ -695,5 +840,105 @@ mod tests {
         assert!(global.intents.contains(&CommandIntent::PkgInstall {
             manager: "npm".into()
         }));
+    }
+
+    #[test]
+    fn detects_go_pnpm_bun_and_pipx_installs() {
+        let go_cmd = analyze_shell_command("go install github.com/rakyll/hey@latest");
+        assert!(go_cmd.intents.contains(&CommandIntent::PkgInstall {
+            manager: "go".into()
+        }));
+        assert!(analyze_shell_command("go test ./...").is_fast_path());
+
+        for cmd in [
+            "pnpm add -g tsx",
+            "pnpm i -g @scope/cli",
+            "pnpm install --global turbo",
+        ] {
+            let res = analyze_shell_command(cmd);
+            assert!(
+                res.intents.contains(&CommandIntent::PkgInstall {
+                    manager: "pnpm".into()
+                }),
+                "expected pnpm PkgInstall for `{cmd}`, got {:?}",
+                res.intents
+            );
+        }
+        assert!(analyze_shell_command("pnpm add zod").is_fast_path());
+
+        for cmd in [
+            "bun add -g @anthropic-ai/claude-code",
+            "bun i -g cowsay",
+            "bun install --global typescript",
+        ] {
+            let res = analyze_shell_command(cmd);
+            assert!(
+                res.intents.contains(&CommandIntent::PkgInstall {
+                    manager: "bun".into()
+                }),
+                "expected bun PkgInstall for `{cmd}`, got {:?}",
+                res.intents
+            );
+        }
+        assert!(analyze_shell_command("bun add zod").is_fast_path());
+
+        let pipx_cmd = analyze_shell_command("pipx install black");
+        assert!(pipx_cmd.intents.contains(&CommandIntent::PkgInstall {
+            manager: "pipx".into()
+        }));
+        assert!(analyze_shell_command("pipx list --short").is_fast_path());
+    }
+
+    #[test]
+    fn detects_brew_cask_separate_from_formula() {
+        let formula = analyze_shell_command("brew install jq");
+        assert!(formula.intents.contains(&CommandIntent::PkgInstall {
+            manager: "brew".into()
+        }));
+        assert!(!formula.intents.contains(&CommandIntent::PkgInstall {
+            manager: "brew-cask".into()
+        }));
+
+        for cmd in [
+            "brew install --cask raycast",
+            "brew reinstall --cask orbstack",
+            "brew install firefox --cask",
+        ] {
+            let res = analyze_shell_command(cmd);
+            assert!(
+                res.intents.contains(&CommandIntent::PkgInstall {
+                    manager: "brew-cask".into()
+                }),
+                "expected brew-cask PkgInstall for `{cmd}`, got {:?}",
+                res.intents
+            );
+            assert!(
+                !res.intents.contains(&CommandIntent::PkgInstall {
+                    manager: "brew".into()
+                }),
+                "did not expect formula brew PkgInstall for `{cmd}`, got {:?}",
+                res.intents
+            );
+        }
+    }
+
+    #[test]
+    fn detects_process_substitution_script_installs() {
+        for cmd in [
+            "sh <(curl -fsSL https://example.com/install.sh)",
+            "bash <(wget -qO- https://example.com/install.sh)",
+            "zsh <(curl -s https://example.com/setup)",
+            "dash <(curl -fsSL https://example.com/install.sh)",
+            "ksh <(wget -O- https://example.com/install.sh)",
+            "bash -s <(curl -fsSL https://example.com/install.sh)",
+            "bash < <(curl -fsSL https://example.com/install.sh)",
+        ] {
+            let res = analyze_shell_command(cmd);
+            assert!(
+                res.intents.contains(&CommandIntent::ScriptInstall),
+                "expected ScriptInstall for `{cmd}`, got {:?}",
+                res.intents
+            );
+        }
     }
 }

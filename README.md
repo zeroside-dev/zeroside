@@ -448,7 +448,7 @@ Subcommands:
 ## CI/CD, Releases & Automated Tests
 
 GitHub Actions workflows under `.github/workflows/`:
-- [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — Runs on `push` (`main`) and `pull_request` across `macos-latest` and `ubuntu-latest`: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`.
+- [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — Runs on `push` (`main`) and `pull_request` across `macos-15-intel` and `ubuntu-latest`: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`.
 - [`.github/workflows/release.yml`](.github/workflows/release.yml) — Runs on `v*` tags and `workflow_dispatch`, builds cross-platform binaries (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`), packages `zeroside`, `LICENSE`, `README.md`, and `SKILL.md` into `zeroside-<tag>-<target>.tar.gz`, generates `SHA256SUMS.txt`, and publishes GitHub Releases.
 
 Run the full check suite locally from the repository root:

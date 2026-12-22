@@ -3277,6 +3277,7 @@ dependencies = [
  "dirs",
  "serde",
  "serde_json",
+ "sysinfo",
  "tempfile",
 ]
 
@@ -3295,6 +3296,7 @@ dependencies = [
  "anyhow",
  "clap",
  "crossterm",
+ "libc",
  "ratatui",
  "serde",
  "serde_json",
@@ -3331,6 +3333,7 @@ dependencies = [
  "async-trait",
  "bollard",
  "dirs",
+ "futures-util",
  "libc",
  "listeners",
  "serde",

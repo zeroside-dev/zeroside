@@ -104,6 +104,7 @@ pub enum ResourceKind {
     Emulator,
     Worktree,
     GitBranch,
+    Network,
     EphemeralPrefix,
     GlobalPackage,
     FsEntry,
@@ -125,6 +126,7 @@ impl ResourceKind {
             Self::Emulator => "emulator",
             Self::Worktree => "worktree",
             Self::GitBranch => "git_branch",
+            Self::Network => "network",
             Self::EphemeralPrefix => "ephemeral_prefix",
             Self::GlobalPackage => "global_package",
             Self::FsEntry => "fs_entry",
@@ -146,6 +148,7 @@ impl ResourceKind {
             "emulator" => Some(Self::Emulator),
             "worktree" => Some(Self::Worktree),
             "git_branch" => Some(Self::GitBranch),
+            "network" => Some(Self::Network),
             "ephemeral_prefix" => Some(Self::EphemeralPrefix),
             "global_package" => Some(Self::GlobalPackage),
             "fs_entry" => Some(Self::FsEntry),
@@ -472,6 +475,31 @@ pub struct Scope {
     pub env: std::collections::BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerHealth {
+    pub ok: bool,
+    pub schema_version: u32,
+    pub journal_mode: String,
+    pub db_bytes: u64,
+    pub details: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceStateCounts {
+    pub active_unreachable: usize,
+    pub quarantined: usize,
+    pub promoted: usize,
+    pub cleaned: usize,
+    pub ignored: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerPruneReport {
+    pub deleted_receipts: usize,
+    pub deleted_resources: usize,
+    pub deleted_roots: usize,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,6 +519,16 @@ mod tests {
             CleanupAction::VmStop
         );
         assert!(CleanupAction::from_str("nonexistent_action").is_err());
+    }
+
+    #[test]
+    fn resource_kind_network_roundtrip() {
+        assert_eq!(ResourceKind::Network.as_str(), "network");
+        assert_eq!(ResourceKind::Network.to_string(), "network");
+        assert_eq!(
+            ResourceKind::from_str("network").unwrap(),
+            ResourceKind::Network
+        );
     }
 
     #[test]

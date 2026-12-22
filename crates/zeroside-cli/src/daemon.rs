@@ -1547,9 +1547,9 @@ mod pid_monitor {
                 }
 
                 loop {
-                    let fd = unsafe {
-                        libc::syscall(libc::SYS_pidfd_open, pid as libc::c_int, 0 as libc::c_uint)
-                    };
+                    let flags: libc::c_uint = 0;
+                    let fd =
+                        unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::c_int, flags) };
                     if fd >= 0 {
                         let owned = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
                         // SAFETY: `owned` is a valid, open pidfd owned solely by this `AsyncFd`

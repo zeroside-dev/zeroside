@@ -32,12 +32,14 @@ impl Default for SimulatorProvider {
     }
 }
 
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 #[derive(Debug, Deserialize)]
 struct SimctlListOutput {
     #[serde(default)]
     devices: HashMap<String, Vec<SimctlDevice>>,
 }
 
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 #[derive(Debug, Deserialize)]
 struct SimctlDevice {
     udid: String,
@@ -392,6 +394,7 @@ fn find_running_adb_server() -> Option<(u32, u64)> {
     None
 }
 
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 fn parse_simctl_booted_json(raw: &str) -> Vec<BootedIosSim> {
     let Ok(parsed) = serde_json::from_str::<SimctlListOutput>(raw) else {
         return Vec::new();

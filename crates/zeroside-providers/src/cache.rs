@@ -42,6 +42,7 @@ struct KnownCache {
 
 fn known_agent_caches() -> Vec<KnownCache> {
     let home = effective_home_dir();
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut list = vec![
         KnownCache {
             label: "npm/_npx cache",

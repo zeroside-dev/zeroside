@@ -226,9 +226,9 @@ One-off dependencies are tracked at execution time (Level 1) via **agent lifecyc
 `zeroside init` detects installed coding agents and idempotently merges or uninstalls non-blocking hooks in their configuration files (creating a `.bak` backup and writing atomically while preserving symlink targets):
 
 - **Claude Code** (`~/.claude/settings.json`)
-- **Codex CLI** (`~/.codex/hooks.json`)
-- **Cursor** (`~/.cursor/hooks.json`)
-- **OpenCode** (`~/.config/opencode/opencode.json`)
+- **Codex CLI** (`~/.codex/hooks.json` — requires trusting/enabling hooks via `/hooks` inside Codex CLI; use `zeroside wrap --agent codex -- codex` for ephemeral prefix isolation)
+- **Cursor** (`~/.cursor/hooks.json` — `beforeShellExecution` returns `{"permission":"allow"}`)
+- **OpenCode** (`~/.config/opencode/plugins/zeroside.ts` plugin; automatically cleans legacy top-level `"hooks"` from `~/.config/opencode/opencode.json`)
 
 ```bash
 # Check agent detection and hook configuration completeness/binary health without modifying files
@@ -244,9 +244,9 @@ zeroside init --agent claude-code
 zeroside init --uninstall
 ```
 
-During a hooked session (strictly **non-blocking**—hook errors warn to `stderr` and still exit `0` with `{}`):
-- `SessionStart`: Safely detects the parent-agent PID (`agent_pid`/`pid`/`parent_pid` payload, `ZEROSIDE_AGENT_PID`, or up to 8 ancestor hops via `sysinfo` skipping transient shells/wrappers—returning `None` rather than a shell PID when none matches), persists `root_pid_start_time`, registers the active session root in the ledger, and writes `ZEROSIDE_SESSION_ID`, `TMPDIR`, and ephemeral prefix variables to `$CLAUDE_ENV_FILE` (when provided).
-- `PreToolUse`: Runs `zeroside-ast` (`brush-parser`) on the shell command. Read-only commands take a fast path (`{}`); matching install/script/container/worktree/VM/simulator operations capture a baseline snapshot. If `SessionStart` did not run beforehand, lazy `PreToolUse` creates `sessions/<id>/tmp` only (`prefix_dir: None`) so package snapshotters continue inspecting the real host root.
+During a hooked session (strictly **non-blocking**—hook errors warn to `stderr` and still exit `0` with `{}` or `{"permission":"allow"}` for Cursor `beforeShellExecution`):
+- `SessionStart`: Safely detects the parent-agent PID (`agent_pid`/`pid`/`parent_pid` payload, `ZEROSIDE_AGENT_PID`, or up to 8 ancestor hops via `sysinfo` skipping transient shells/wrappers—returning `None` rather than a shell PID when none matches), persists `root_pid_start_time`, registers the active session root in the ledger, and writes `ZEROSIDE_SESSION_ID`, `TMPDIR`, and ephemeral prefix variables to `$CLAUDE_ENV_FILE` (when provided). `prefix_dir` is recorded only when ephemeral env vars are actually injected into the session (`$CLAUDE_ENV_FILE` or running inside `zeroside wrap`), keeping `prefix_dir: None` otherwise so global package snapshotters inspect the real host root.
+- `PreToolUse`: Runs `zeroside-ast` (`brush-parser`) on the shell command. Read-only commands take a fast path (`{}`, or `{"permission":"allow"}` for Cursor `beforeShellExecution`); matching install/script/container/worktree/VM/simulator operations capture a baseline snapshot. If `SessionStart` did not run beforehand, lazy `PreToolUse` creates `sessions/<id>/tmp` only (`prefix_dir: None`) so package snapshotters continue inspecting the real host root.
 - `PostToolUse`: Captures a post-execution snapshot, computes the diff, downgrades confidence if concurrent sessions are active, and stores discovered side effects in the ledger so `zeroside scan` and `zeroside clean` surface them.
 - `Stop` / `SessionEnd`: Marks the session root as ended.
 
@@ -346,8 +346,8 @@ zeroside trash prune --ttl-days 0
 
 #### Temporary Files & Directories (`temp`)
 
-- Scans `--repo` (or git repo root + stale worktrees) for **untracked** files and directories matching configured `temp_patterns` (`.tmp`, `tmp`, `.agent-tmp`, `.claude-tmp`, `.codex-tmp`, `.zeroside-tmp`, `*.tmp`, `*.temp`, `*.agent.tmp`, `*.zeroside.tmp`, `*.heapsnapshot`, `*.cpuprofile`).
-- Protects git-tracked files (even if named `*.tmp` or inside `tmp/`), untracked non-temporary user files, symlinks, `.git/`, `target/`, `node_modules/`, and `.venv/`.
+- Scans `--repo` (or the git repository root) for **untracked** files and directories matching configured `temp_patterns` (`.tmp`, `tmp`, `.agent-tmp`, `.claude-tmp`, `.codex-tmp`, `.zeroside-tmp`, `*.tmp`, `*.temp`, `*.agent.tmp`, `*.zeroside.tmp`, `*.heapsnapshot`, `*.cpuprofile`), plus global agent temporary directories (`~/.codex/.tmp`, `~/.claude/.tmp`, `~/.cursor/.tmp`, `~/.opencode/.tmp`, `~/.t3/.tmp`) when global roots are enabled.
+- Protects git-tracked files (even if named `*.tmp` or inside `tmp/`), untracked non-temporary user files, symlinks, and VCS/build/dependency directories (`.git/`, `target/`, `node_modules/`, `.venv/`, `.gradle/`, `build/`, `Pods/`, `DerivedData/`, `.next/`, `dist/`, etc.).
 - Also cleans ended sessions' `tmp/` directories and unpromoted `prefix/` directories under `~/.zeroside/sessions/`.
 - In `SoftTrash` mode, temporary artifacts are moved into `~/.zeroside/trash/` and can be restored with `zeroside undo`.
 

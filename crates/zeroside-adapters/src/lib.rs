@@ -144,6 +144,26 @@ pub fn default_agent_config_paths(agent: AgentKind) -> (PathBuf, PathBuf) {
     }
 }
 
+/// Returns the default OpenCode plugin file path (`<config_dir>/plugins/zeroside.ts`)
+/// derived from the OpenCode config path (`<config_dir>/opencode.json`).
+pub fn opencode_plugin_path(config_path: &Path) -> PathBuf {
+    let dir = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    dir.join("plugins").join("zeroside.ts")
+}
+
+/// Optional human-readable setup hint for agents requiring manual trust/activation steps.
+pub fn agent_hook_hint(agent: AgentKind) -> Option<&'static str> {
+    match agent {
+        AgentKind::Codex => Some(
+            "Codex CLI requires trusting ~/.codex/hooks.json via `/hooks` inside Codex CLI (tip: run `zeroside wrap --agent codex -- codex` for ephemeral prefix isolation).",
+        ),
+        _ => None,
+    }
+}
+
 /// Probes standard user config directories to discover installed AI coding agents for `zeroside init`.
 pub fn detect_installed_agents() -> Vec<DetectedAgent> {
     AgentKind::all()
@@ -256,6 +276,10 @@ pub fn install_agent_hooks(
         bail!("zeroside_bin must not be empty");
     }
 
+    if agent == AgentKind::OpenCode {
+        return install_opencode_plugin(config_path, bin);
+    }
+
     let existed = config_path.exists();
     let original_bytes = if existed {
         Some(
@@ -331,17 +355,7 @@ pub fn install_agent_hooks(
             )?;
             changed
         }
-        AgentKind::OpenCode => merge_flat_hooks_config(
-            root_obj,
-            agent,
-            bin,
-            &[
-                ("session.created", HookEvent::SessionStart),
-                ("tool.execute.before", HookEvent::PreToolUse),
-                ("tool.execute.after", HookEvent::PostToolUse),
-                ("session.deleted", HookEvent::SessionEnd),
-            ],
-        )?,
+        AgentKind::OpenCode => unreachable!("handled above"),
     };
 
     if !changed {
@@ -384,6 +398,10 @@ pub fn install_agent_hooks(
 
 /// Inspects an agent's hook config file for completeness and binary validity.
 pub fn inspect_agent_hooks(agent: AgentKind, config_path: &Path) -> HookStatusDetail {
+    if agent == AgentKind::OpenCode {
+        return inspect_opencode_plugin(config_path);
+    }
+
     let detected = config_path.exists() || config_path.parent().is_some_and(Path::exists);
     let specs = agent_hook_specs(agent);
     let expected_events = specs.len();
@@ -453,6 +471,10 @@ pub fn inspect_agent_hooks(agent: AgentKind, config_path: &Path) -> HookStatusDe
 /// Idempotently removes zeroside lifecycle hooks from an agent's JSON config file while
 /// preserving all non-zeroside keys and user hooks.
 pub fn uninstall_agent_hooks(agent: AgentKind, config_path: &Path) -> Result<HookUninstallResult> {
+    if agent == AgentKind::OpenCode {
+        return uninstall_opencode_plugin(config_path);
+    }
+
     if !config_path.exists() {
         return Ok(HookUninstallResult {
             agent,
@@ -486,6 +508,37 @@ pub fn uninstall_agent_hooks(agent: AgentKind, config_path: &Path) -> Result<Hoo
         )
     })?;
 
+    let removed_count = strip_zeroside_hooks_from_root(root_obj, agent);
+
+    if removed_count == 0 {
+        return Ok(HookUninstallResult {
+            agent,
+            config_path: config_path.to_path_buf(),
+            backup_path: None,
+            changed: false,
+            removed_count: 0,
+        });
+    }
+
+    let bak = PathBuf::from(format!("{}.bak", config_path.display()));
+    fs::write(&bak, original_bytes)
+        .with_context(|| format!("failed to write backup {}", bak.display()))?;
+
+    let mut rendered = serde_json::to_string_pretty(&root)?;
+    rendered.push('\n');
+    write_file_atomic_preserving_symlink(config_path, rendered.as_bytes())
+        .with_context(|| format!("failed to write {}", config_path.display()))?;
+
+    Ok(HookUninstallResult {
+        agent,
+        config_path: config_path.to_path_buf(),
+        backup_path: Some(bak),
+        changed: true,
+        removed_count,
+    })
+}
+
+fn strip_zeroside_hooks_from_root(root_obj: &mut Map<String, Value>, agent: AgentKind) -> usize {
     let specs = agent_hook_specs(agent);
     let mut removed_count = 0usize;
 
@@ -531,14 +584,96 @@ pub fn uninstall_agent_hooks(agent: AgentKind, config_path: &Path) -> Result<Hoo
         }
     }
 
+    removed_count
+}
+
+fn render_opencode_plugin(zeroside_bin: &str) -> String {
+    let quoted_bin = serde_json::to_string(zeroside_bin).unwrap_or_else(|_| "\"zeroside\"".into());
+    format!(
+        r#"// Managed by zeroside. Do not edit manually.
+import {{ spawnSync }} from "node:child_process";
+
+const ZEROSIDE_BIN = {quoted_bin};
+
+function runZerosideHook(eventName: string, payload: unknown): void {{
+  try {{
+    spawnSync(ZEROSIDE_BIN, ["hook", "opencode", eventName], {{
+      input: JSON.stringify(payload ?? {{}}),
+      stdio: ["pipe", "ignore", "ignore"],
+      timeout: 5000,
+    }});
+  }} catch {{
+    // Strictly non-blocking observer hook.
+  }}
+}}
+
+export const ZerosidePlugin = async () => ({{
+  event: async ({{ event }}: {{ event?: {{ type?: string; properties?: any }} }}) => {{
+    const eventType = event?.type;
+    if (eventType === "session.created") {{
+      runZerosideHook("session-start", {{
+        sessionID: event?.properties?.info?.id,
+        properties: event?.properties,
+      }});
+    }} else if (eventType === "session.deleted") {{
+      runZerosideHook("session-end", {{
+        sessionID: event?.properties?.info?.id,
+        properties: event?.properties,
+      }});
+    }}
+  }},
+  "tool.execute.before": async (input: any, output: any) => {{
+    const command = output?.args?.command ?? input?.args?.command;
+    if (input?.tool === "bash" || typeof command === "string") {{
+      runZerosideHook("pre-tool-use", {{
+        session_id: input?.sessionID,
+        tool_name: input?.tool,
+        tool_use_id: input?.callID,
+        command,
+      }});
+    }}
+  }},
+  "tool.execute.after": async (input: any, output: any) => {{
+    const command = output?.args?.command ?? input?.args?.command;
+    if (input?.tool === "bash" || typeof command === "string") {{
+      runZerosideHook("post-tool-use", {{
+        session_id: input?.sessionID,
+        tool_name: input?.tool,
+        tool_use_id: input?.callID,
+        command,
+      }});
+    }}
+  }},
+}});
+"#
+    )
+}
+
+fn clean_opencode_legacy_hooks(config_path: &Path) -> Result<(Option<PathBuf>, usize)> {
+    if !config_path.exists() {
+        return Ok((None, 0));
+    }
+
+    let original_bytes = fs::read(config_path)
+        .with_context(|| format!("failed to read {}", config_path.display()))?;
+    let text = std::str::from_utf8(&original_bytes)
+        .with_context(|| format!("{} is not valid UTF-8", config_path.display()))?;
+    if text.trim().is_empty() {
+        return Ok((None, 0));
+    }
+
+    let mut root: Value = serde_json::from_str(text)
+        .with_context(|| format!("failed to parse JSON in {}", config_path.display()))?;
+    let root_obj = root.as_object_mut().with_context(|| {
+        format!(
+            "expected top-level JSON object in {}",
+            config_path.display()
+        )
+    })?;
+
+    let removed_count = strip_zeroside_hooks_from_root(root_obj, AgentKind::OpenCode);
     if removed_count == 0 {
-        return Ok(HookUninstallResult {
-            agent,
-            config_path: config_path.to_path_buf(),
-            backup_path: None,
-            changed: false,
-            removed_count: 0,
-        });
+        return Ok((None, 0));
     }
 
     let bak = PathBuf::from(format!("{}.bak", config_path.display()));
@@ -550,11 +685,158 @@ pub fn uninstall_agent_hooks(agent: AgentKind, config_path: &Path) -> Result<Hoo
     write_file_atomic_preserving_symlink(config_path, rendered.as_bytes())
         .with_context(|| format!("failed to write {}", config_path.display()))?;
 
-    Ok(HookUninstallResult {
-        agent,
+    Ok((Some(bak), removed_count))
+}
+
+fn install_opencode_plugin(config_path: &Path, zeroside_bin: &str) -> Result<HookInstallResult> {
+    let (backup_path, removed_legacy) = clean_opencode_legacy_hooks(config_path)?;
+    let plugin_path = opencode_plugin_path(config_path);
+    let expected = render_opencode_plugin(zeroside_bin);
+
+    let plugin_up_to_date = fs::read_to_string(&plugin_path)
+        .ok()
+        .is_some_and(|existing| existing == expected);
+
+    let plugin_changed = if plugin_up_to_date {
+        false
+    } else {
+        if let Some(parent) = plugin_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create directory {}", parent.display()))?;
+        }
+        write_file_atomic_preserving_symlink(&plugin_path, expected.as_bytes())
+            .with_context(|| format!("failed to write {}", plugin_path.display()))?;
+        true
+    };
+
+    Ok(HookInstallResult {
+        agent: AgentKind::OpenCode,
         config_path: config_path.to_path_buf(),
-        backup_path: Some(bak),
-        changed: true,
+        backup_path,
+        changed: removed_legacy > 0 || plugin_changed,
+    })
+}
+
+fn extract_opencode_plugin_bin(plugin_text: &str) -> Option<String> {
+    for line in plugin_text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("const ZEROSIDE_BIN = ") {
+            let literal = rest.trim_end_matches(';').trim();
+            if let Ok(parsed) = serde_json::from_str::<String>(literal) {
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
+fn count_opencode_plugin_events(plugin_text: &str) -> usize {
+    if !plugin_text.contains("spawnSync") || !plugin_text.contains("\"opencode\"") {
+        return 0;
+    }
+    [
+        "session-start",
+        "pre-tool-use",
+        "post-tool-use",
+        "session-end",
+    ]
+    .into_iter()
+    .filter(|ev| plugin_text.contains(&format!("\"{ev}\"")))
+    .count()
+}
+
+fn opencode_has_legacy_zeroside_hooks(parsed: &Value) -> bool {
+    let Some(hooks_obj) = parsed.get("hooks").and_then(Value::as_object) else {
+        return false;
+    };
+    for (event_key, event, _) in agent_hook_specs(AgentKind::OpenCode) {
+        let Some(arr) = hooks_obj.get(*event_key).and_then(Value::as_array) else {
+            continue;
+        };
+        for entry in arr {
+            if let Some(inner) = entry.get("hooks").and_then(Value::as_array) {
+                for hook in inner {
+                    if let Some(cmd) = hook.get("command").and_then(Value::as_str)
+                        && is_zeroside_event_command(cmd, AgentKind::OpenCode, *event)
+                    {
+                        return true;
+                    }
+                }
+            } else if let Some(cmd) = entry.get("command").and_then(Value::as_str)
+                && is_zeroside_event_command(cmd, AgentKind::OpenCode, *event)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn inspect_opencode_plugin(config_path: &Path) -> HookStatusDetail {
+    let plugin_path = opencode_plugin_path(config_path);
+    let detected = config_path.exists()
+        || plugin_path.exists()
+        || config_path.parent().is_some_and(Path::exists);
+    let expected_events = agent_hook_specs(AgentKind::OpenCode).len();
+
+    let plugin_text = fs::read_to_string(&plugin_path).ok();
+    let configured_events = plugin_text
+        .as_deref()
+        .map(count_opencode_plugin_events)
+        .unwrap_or(0);
+    let configured_bin = plugin_text.as_deref().and_then(extract_opencode_plugin_bin);
+
+    let has_legacy_hooks = fs::read_to_string(config_path)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .is_some_and(|parsed| opencode_has_legacy_zeroside_hooks(&parsed));
+
+    let configured =
+        expected_events > 0 && configured_events == expected_events && !has_legacy_hooks;
+    let bin_exists = configured_bin.as_deref().is_some_and(command_binary_exists);
+
+    HookStatusDetail {
+        agent: AgentKind::OpenCode,
+        config_path: config_path.to_path_buf(),
+        detected,
+        configured,
+        configured_events,
+        expected_events,
+        configured_bin,
+        bin_exists,
+    }
+}
+
+fn uninstall_opencode_plugin(config_path: &Path) -> Result<HookUninstallResult> {
+    let plugin_path = opencode_plugin_path(config_path);
+    let mut removed_count = 0usize;
+    let mut changed = false;
+
+    if fs::symlink_metadata(&plugin_path).is_ok() {
+        let plugin_events = fs::read_to_string(&plugin_path)
+            .ok()
+            .map(|text| count_opencode_plugin_events(&text))
+            .unwrap_or(0);
+        fs::remove_file(&plugin_path)
+            .with_context(|| format!("failed to remove {}", plugin_path.display()))?;
+        removed_count += plugin_events.max(1);
+        changed = true;
+    }
+
+    let (backup_path, legacy_removed) = clean_opencode_legacy_hooks(config_path)?;
+    if legacy_removed > 0 {
+        removed_count += legacy_removed;
+        changed = true;
+    }
+
+    Ok(HookUninstallResult {
+        agent: AgentKind::OpenCode,
+        config_path: config_path.to_path_buf(),
+        backup_path,
+        changed,
         removed_count,
     })
 }
@@ -1257,7 +1539,14 @@ mod tests {
         fs::create_dir_all(opencode_path.parent().unwrap()).unwrap();
         fs::write(
             &opencode_path,
-            r#"{"$schema": "https://opencode.ai/config.json"}"#,
+            r#"{
+  "$schema": "https://opencode.ai/config.json",
+  "hooks": {
+    "session.created": [{ "command": "zeroside hook opencode session-start" }],
+    "tool.execute.before": [{ "command": "zeroside hook opencode pre-tool-use" }],
+    "custom": [{ "command": "echo keep-me" }]
+  }
+}"#,
         )
         .unwrap();
         let res_oc = install_agent_hooks(AgentKind::OpenCode, &opencode_path, "zeroside").unwrap();
@@ -1266,10 +1555,20 @@ mod tests {
         let oc_json: Value =
             serde_json::from_str(&fs::read_to_string(&opencode_path).unwrap()).unwrap();
         assert_eq!(oc_json["$schema"], "https://opencode.ai/config.json");
-        assert_eq!(
-            oc_json["hooks"]["tool.execute.before"][0]["command"],
-            "zeroside hook opencode pre-tool-use"
-        );
+        assert!(oc_json["hooks"].get("session.created").is_none());
+        assert!(oc_json["hooks"].get("tool.execute.before").is_none());
+        assert_eq!(oc_json["hooks"]["custom"][0]["command"], "echo keep-me");
+
+        let plugin_path = opencode_plugin_path(&opencode_path);
+        assert!(plugin_path.is_file());
+        let plugin_src = fs::read_to_string(&plugin_path).unwrap();
+        assert!(plugin_src.contains("import { spawnSync } from \"node:child_process\";"));
+        assert!(plugin_src.contains("export const ZerosidePlugin = async () =>"));
+        assert!(plugin_src.contains("session.created"));
+        assert!(plugin_src.contains("session.deleted"));
+        assert!(plugin_src.contains("tool.execute.before"));
+        assert!(plugin_src.contains("tool.execute.after"));
+        assert!(plugin_src.contains("output?.args?.command ?? input?.args?.command"));
         assert!(
             !install_agent_hooks(AgentKind::OpenCode, &opencode_path, "zeroside")
                 .unwrap()
@@ -1736,50 +2035,132 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&cursor_path).unwrap()).unwrap();
         assert_eq!(cursor_after["version"], 1);
         assert!(cursor_after.get("hooks").is_none());
+        // 3. OpenCode plugin install, inspect (including stale legacy hooks), and uninstall without opencode.json
+        let oc_dir = dir.path().join(".config").join("opencode");
+        let oc_cfg = oc_dir.join("opencode.json");
+        fs::create_dir_all(&oc_dir).unwrap();
+        fs::write(
+            &oc_cfg,
+            r#"{
+  "$schema": "https://opencode.ai/config.json",
+  "hooks": {
+    "session.created": [{ "command": "zeroside hook opencode session-start" }]
+  }
+}"#,
+        )
+        .unwrap();
+
+        // Stale legacy hooks without plugin -> configured=false
+        let oc_stale = inspect_agent_hooks(AgentKind::OpenCode, &oc_cfg);
+        assert!(!oc_stale.configured);
+        assert_eq!(oc_stale.configured_events, 0);
+
+        let oc_inst = install_agent_hooks(AgentKind::OpenCode, &oc_cfg, &bin_str).unwrap();
+        assert!(oc_inst.changed);
+        assert!(oc_inst.backup_path.is_some());
+        let oc_after_inst: Value =
+            serde_json::from_str(&fs::read_to_string(&oc_cfg).unwrap()).unwrap();
+        assert!(oc_after_inst.get("hooks").is_none());
+        assert_eq!(oc_after_inst["$schema"], "https://opencode.ai/config.json");
+
+        let oc_detail = inspect_agent_hooks(AgentKind::OpenCode, &oc_cfg);
+        assert!(oc_detail.detected);
+        assert!(oc_detail.configured);
+        assert_eq!(oc_detail.configured_events, 4);
+        assert_eq!(oc_detail.expected_events, 4);
+        assert_eq!(oc_detail.configured_bin.as_deref(), Some(bin_str.as_str()));
+        assert!(oc_detail.bin_exists);
+
+        // Even if opencode.json is deleted, uninstall still removes plugins/zeroside.ts
+        fs::remove_file(&oc_cfg).unwrap();
+        let oc_un = uninstall_agent_hooks(AgentKind::OpenCode, &oc_cfg).unwrap();
+        assert!(oc_un.changed);
+        assert_eq!(oc_un.removed_count, 4);
+        assert!(!opencode_plugin_path(&oc_cfg).exists());
+        let oc_un2 = uninstall_agent_hooks(AgentKind::OpenCode, &oc_cfg).unwrap();
+        assert!(!oc_un2.changed);
+        assert_eq!(oc_un2.removed_count, 0);
     }
 
     #[cfg(unix)]
     #[test]
     fn install_and_uninstall_preserve_symlink_target() {
         let dir = TempDir::new().unwrap();
-        let real_cfg = dir.path().join("dotfiles").join("opencode.json");
-        fs::create_dir_all(real_cfg.parent().unwrap()).unwrap();
+
+        // 1. OpenCode symlinked opencode.json: legacy hooks cleanup preserves symlink target.
+        let real_oc = dir.path().join("dotfiles").join("opencode.json");
+        fs::create_dir_all(real_oc.parent().unwrap()).unwrap();
         fs::write(
-            &real_cfg,
-            r#"{"$schema":"https://opencode.ai/config.json"}"#,
+            &real_oc,
+            r#"{
+  "$schema": "https://opencode.ai/config.json",
+  "hooks": {
+    "session.created": [{ "command": "zeroside hook opencode session-start" }]
+  }
+}"#,
         )
         .unwrap();
 
-        let link_cfg = dir
+        let link_oc = dir
             .path()
             .join(".config")
             .join("opencode")
             .join("opencode.json");
-        fs::create_dir_all(link_cfg.parent().unwrap()).unwrap();
-        std::os::unix::fs::symlink(&real_cfg, &link_cfg).unwrap();
+        fs::create_dir_all(link_oc.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&real_oc, &link_oc).unwrap();
 
-        let res = install_agent_hooks(AgentKind::OpenCode, &link_cfg, "zeroside").unwrap();
-        assert!(res.changed);
+        let oc_res = install_agent_hooks(AgentKind::OpenCode, &link_oc, "zeroside").unwrap();
+        assert!(oc_res.changed);
         assert!(
-            fs::symlink_metadata(&link_cfg)
+            fs::symlink_metadata(&link_oc)
                 .unwrap()
                 .file_type()
                 .is_symlink()
         );
-        let installed: Value =
-            serde_json::from_str(&fs::read_to_string(&real_cfg).unwrap()).unwrap();
-        assert!(installed["hooks"]["session.created"].is_array());
+        let cleaned_oc: Value =
+            serde_json::from_str(&fs::read_to_string(&real_oc).unwrap()).unwrap();
+        assert!(cleaned_oc.get("hooks").is_none());
+        assert!(opencode_plugin_path(&link_oc).is_file());
 
-        let unres = uninstall_agent_hooks(AgentKind::OpenCode, &link_cfg).unwrap();
-        assert!(unres.changed);
+        let oc_un = uninstall_agent_hooks(AgentKind::OpenCode, &link_oc).unwrap();
+        assert!(oc_un.changed);
+        assert!(!opencode_plugin_path(&link_oc).exists());
         assert!(
-            fs::symlink_metadata(&link_cfg)
+            fs::symlink_metadata(&link_oc)
                 .unwrap()
                 .file_type()
                 .is_symlink()
         );
-        let uninstalled: Value =
-            serde_json::from_str(&fs::read_to_string(&real_cfg).unwrap()).unwrap();
-        assert!(uninstalled.get("hooks").is_none());
+
+        // 2. Cursor symlinked hooks.json: install & uninstall both preserve symlink target.
+        let real_cursor = dir.path().join("dotfiles").join("cursor-hooks.json");
+        fs::write(&real_cursor, r#"{"version":1}"#).unwrap();
+        let link_cursor = dir.path().join(".cursor").join("hooks.json");
+        fs::create_dir_all(link_cursor.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&real_cursor, &link_cursor).unwrap();
+
+        let cur_res = install_agent_hooks(AgentKind::Cursor, &link_cursor, "zeroside").unwrap();
+        assert!(cur_res.changed);
+        assert!(
+            fs::symlink_metadata(&link_cursor)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let installed_cur: Value =
+            serde_json::from_str(&fs::read_to_string(&real_cursor).unwrap()).unwrap();
+        assert!(installed_cur["hooks"]["beforeShellExecution"].is_array());
+
+        let cur_un = uninstall_agent_hooks(AgentKind::Cursor, &link_cursor).unwrap();
+        assert!(cur_un.changed);
+        assert!(
+            fs::symlink_metadata(&link_cursor)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let uninstalled_cur: Value =
+            serde_json::from_str(&fs::read_to_string(&real_cursor).unwrap()).unwrap();
+        assert!(uninstalled_cur.get("hooks").is_none());
     }
 }

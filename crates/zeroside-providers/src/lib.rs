@@ -216,38 +216,66 @@ impl ProviderRegistry {
         ctx: &ScanContext,
         provider_filter: Option<&str>,
     ) -> Result<Vec<DiscoveredResource>> {
+        let docker_available = if provider_filter == Some("docker") {
+            docker::has_reachable_docker_daemon().await
+        } else {
+            true
+        };
+        self.scan_filtered_with_docker_availability(ctx, provider_filter, docker_available)
+            .await
+    }
+
+    async fn scan_filtered_with_docker_availability(
+        &self,
+        ctx: &ScanContext,
+        provider_filter: Option<&str>,
+        docker_available: bool,
+    ) -> Result<Vec<DiscoveredResource>> {
+        if provider_filter == Some("docker") && !docker_available {
+            tracing::debug!(
+                "no running docker-compatible daemon detected; short-circuiting docker scan"
+            );
+            return Ok(Vec::new());
+        }
+
         let mut effective_ctx = ctx.clone();
         let mut results = Vec::new();
 
         // Phase 1: Worktree provider populates `stale_worktrees` and `protected_worktrees`
-        // for dependent providers (`process`, `docker`, `temp`), even when `provider_filter`
-        // targets one of those dependents without `"worktree"`.
+        // for dependent providers (`process`, `docker`).
+        // - Full `scan_orphans` runs when `provider_filter` is `None` or `Some("worktree")`.
+        // - Lightweight `scan_worktree_context` (no disk-size traversal) runs when
+        //   `provider_filter` is `Some("process")` or `Some("docker")`.
+        // - `Some("temp")` skips Phase 1 completely.
         let include_worktree_results =
             provider_filter.is_none() || provider_filter == Some("worktree");
-        let need_worktree_context = include_worktree_results
-            || matches!(provider_filter, Some("process" | "docker" | "temp"));
+        let need_lightweight_worktree_context =
+            matches!(provider_filter, Some("process" | "docker"));
 
-        if need_worktree_context && let Some(wt_provider) = self.get("worktree") {
-            match wt_provider.scan_orphans(&effective_ctx).await {
-                Ok(mut items) => {
-                    for item in &items {
-                        if item.kind == ResourceKind::Worktree {
-                            let path = PathBuf::from(&item.target_key);
-                            if item.risk_level == RiskLevel::High {
-                                if !effective_ctx.protected_worktrees.contains(&path) {
-                                    effective_ctx.protected_worktrees.push(path);
-                                }
-                            } else if !effective_ctx.stale_worktrees.contains(&path) {
-                                effective_ctx.stale_worktrees.push(path);
-                            }
-                        }
-                    }
-                    if include_worktree_results {
+        if include_worktree_results {
+            if let Some(wt_provider) = self.get("worktree") {
+                match wt_provider.scan_orphans(&effective_ctx).await {
+                    Ok(mut items) => {
+                        collect_worktree_context_paths(&items, &mut effective_ctx);
                         results.append(&mut items);
                     }
+                    Err(err) => {
+                        tracing::warn!(provider = "worktree", error = %err, "provider scan failed");
+                    }
+                }
+            }
+        } else if need_lightweight_worktree_context {
+            let wt_provider = WorktreeProvider::new();
+            match wt_provider.scan_worktree_context(&effective_ctx).await {
+                Ok(items) => {
+                    collect_worktree_context_paths(&items, &mut effective_ctx);
                 }
                 Err(err) => {
-                    tracing::warn!(provider = "worktree", error = %err, "provider scan failed");
+                    tracing::warn!(
+                        provider = "worktree",
+                        error = %err,
+                        "worktree context scan failed"
+                    );
                 }
             }
         }
@@ -372,6 +400,21 @@ impl ProviderRegistry {
 
         sort_findings(&mut results);
         results
+    }
+}
+
+fn collect_worktree_context_paths(items: &[DiscoveredResource], ctx: &mut ScanContext) {
+    for item in items {
+        if item.kind == ResourceKind::Worktree {
+            let path = PathBuf::from(&item.target_key);
+            if item.risk_level == RiskLevel::High {
+                if !ctx.protected_worktrees.contains(&path) {
+                    ctx.protected_worktrees.push(path);
+                }
+            } else if !ctx.stale_worktrees.contains(&path) {
+                ctx.stale_worktrees.push(path);
+            }
+        }
     }
 }
 
@@ -768,5 +811,64 @@ uninstall_cmd = "pipx uninstall {target}"
             })
             .expect("process in clean stale worktree should be detected under process filter");
         assert_eq!(clean_proc_filtered.risk_level, RiskLevel::Low);
+    }
+
+    #[tokio::test]
+    async fn scan_filtered_docker_short_circuits_and_temp_skips_worktrees() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "zeroside-test")
+                .env("GIT_AUTHOR_EMAIL", "test@zeroside.dev")
+                .env("GIT_COMMITTER_NAME", "zeroside-test")
+                .env("GIT_COMMITTER_EMAIL", "test@zeroside.dev")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed", args);
+        };
+
+        run_git(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "initial"]);
+
+        let merged_wt = tmp.path().join("wt-merged");
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/merged",
+                merged_wt.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(merged_wt.join("wt-only.tmp"), "inside worktree").unwrap();
+        std::fs::write(repo.join("repo-only.tmp"), "inside repo").unwrap();
+
+        let reg = ProviderRegistry::with_defaults();
+        let ctx = ScanContext {
+            repo_root: Some(repo),
+            explicit_repo: true,
+            ..Default::default()
+        };
+
+        // `--provider docker` when Docker daemon is unavailable returns empty immediately
+        // without scanning worktrees.
+        let docker_findings = reg
+            .scan_filtered_with_docker_availability(&ctx, Some("docker"), false)
+            .await
+            .unwrap();
+        assert!(docker_findings.is_empty());
+
+        // `--provider temp` skips WorktreeProvider and does not walk stale worktrees.
+        let temp_findings = reg.scan_filtered(&ctx, Some("temp")).await.unwrap();
+        assert_eq!(temp_findings.len(), 1, "got {temp_findings:?}");
+        assert_eq!(temp_findings[0].display_name, "repo-only.tmp");
     }
 }

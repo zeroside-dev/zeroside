@@ -42,10 +42,23 @@ impl Default for DockerProvider {
     }
 }
 
+pub async fn has_reachable_docker_daemon() -> bool {
+    connect_docker_best_effort().await.is_some()
+}
+
 pub async fn connect_docker_best_effort() -> Option<Docker> {
-    if let Some(host) = std::env::var_os("DOCKER_HOST")
-        && !host.is_empty()
-    {
+    let docker_host = std::env::var_os("DOCKER_HOST").filter(|v| !v.is_empty());
+    let docker_context = std::env::var_os("DOCKER_CONTEXT").filter(|v| !v.is_empty());
+    let home = effective_home_dir();
+    connect_docker_best_effort_with(docker_host, docker_context, &home).await
+}
+
+async fn connect_docker_best_effort_with(
+    docker_host: Option<std::ffi::OsString>,
+    docker_context: Option<std::ffi::OsString>,
+    home: &std::path::Path,
+) -> Option<Docker> {
+    if docker_host.is_some() {
         if let Ok(client) = Docker::connect_with_defaults()
             && let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(2), client.ping()).await
         {
@@ -55,32 +68,45 @@ pub async fn connect_docker_best_effort() -> Option<Docker> {
     }
 
     let mut candidates: Vec<Docker> = Vec::new();
-    if let Ok(d) = Docker::connect_with_current_context() {
-        candidates.push(d);
-    }
-    if let Ok(d) = Docker::connect_with_local_defaults() {
-        candidates.push(d);
-    }
+    let has_context_cfg = docker_context.is_some() || has_docker_context_config(home);
 
     #[cfg(unix)]
     {
-        let home = effective_home_dir();
-        let sock_paths = vec![
-            PathBuf::from("/var/run/docker.sock"),
-            home.join(".orbstack/run/docker.sock"),
-            home.join(".colima/default/docker.sock"),
-            home.join(".docker/run/docker.sock"),
-        ];
-        for sock in sock_paths {
-            if sock.exists()
-                && let Ok(d) = Docker::connect_with_socket(
-                    &sock.to_string_lossy(),
-                    5,
-                    bollard::API_DEFAULT_VERSION,
-                )
-            {
+        let existing_sockets: Vec<PathBuf> = known_docker_socket_paths(home)
+            .into_iter()
+            .filter(|p| p.exists())
+            .collect();
+
+        if !has_context_cfg && existing_sockets.is_empty() {
+            return None;
+        }
+
+        if has_context_cfg && let Ok(d) = Docker::connect_with_current_context() {
+            candidates.push(d);
+        }
+        if std::path::Path::new("/var/run/docker.sock").exists()
+            && let Ok(d) = Docker::connect_with_local_defaults()
+        {
+            candidates.push(d);
+        }
+        for sock in existing_sockets {
+            if let Ok(d) = Docker::connect_with_socket(
+                &sock.to_string_lossy(),
+                5,
+                bollard::API_DEFAULT_VERSION,
+            ) {
                 candidates.push(d);
             }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        if has_context_cfg && let Ok(d) = Docker::connect_with_current_context() {
+            candidates.push(d);
+        }
+        if let Ok(d) = Docker::connect_with_local_defaults() {
+            candidates.push(d);
         }
     }
 
@@ -90,6 +116,29 @@ pub async fn connect_docker_best_effort() -> Option<Docker> {
         }
     }
     None
+}
+
+fn has_docker_context_config(home: &std::path::Path) -> bool {
+    home.join(".docker/config.json").is_file() || home.join(".docker/contexts").is_dir()
+}
+
+#[cfg(unix)]
+fn known_docker_socket_paths(home: &std::path::Path) -> Vec<PathBuf> {
+    let mut paths = vec![
+        PathBuf::from("/var/run/docker.sock"),
+        home.join(".orbstack/run/docker.sock"),
+        home.join(".colima/default/docker.sock"),
+        home.join(".docker/run/docker.sock"),
+        home.join(".rd/docker.sock"),
+    ];
+    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR")
+        && !xdg.is_empty()
+    {
+        let xdg_path = PathBuf::from(xdg);
+        paths.push(xdg_path.join("docker.sock"));
+        paths.push(xdg_path.join("podman/podman.sock"));
+    }
+    paths
 }
 
 /// Returns `true` when a Docker Engine event represents container termination/removal or
@@ -1155,5 +1204,27 @@ mod tests {
         assert!(is_builtin_docker_network("ingress"));
         assert!(is_builtin_docker_network("docker_gwbridge"));
         assert!(!is_builtin_docker_network("agent_default"));
+    }
+
+    #[tokio::test]
+    async fn connect_docker_best_effort_short_circuits_when_no_sockets_or_context() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let fake_home = tmp.path().join("empty-home");
+        std::fs::create_dir_all(&fake_home).unwrap();
+
+        assert!(!has_docker_context_config(&fake_home));
+
+        // When no DOCKER_HOST/DOCKER_CONTEXT, no ~/.docker config, and no /var/run/docker.sock
+        // (or if /var/run/docker.sock doesn't exist), it short-circuits immediately.
+        let started = std::time::Instant::now();
+        let res = connect_docker_best_effort_with(None, None, &fake_home).await;
+        if !std::path::Path::new("/var/run/docker.sock").exists() {
+            assert!(res.is_none());
+            assert!(
+                started.elapsed() < Duration::from_millis(500),
+                "expected immediate short-circuit, took {:?}",
+                started.elapsed()
+            );
+        }
     }
 }

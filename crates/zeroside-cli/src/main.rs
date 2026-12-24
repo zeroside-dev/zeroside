@@ -16,9 +16,9 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use tracing_subscriber::EnvFilter;
 use zeroside_adapters::{
-    AgentKind, HookEvent, HookStatusDetail, default_agent_config_paths, detect_agent_ancestor_pid,
-    detect_installed_agents, inspect_agent_hooks, install_agent_hooks, parse_hook_payload,
-    uninstall_agent_hooks,
+    AgentKind, HookEvent, HookStatusDetail, agent_hook_hint, default_agent_config_paths,
+    detect_agent_ancestor_pid, detect_installed_agents, inspect_agent_hooks, install_agent_hooks,
+    parse_hook_payload, uninstall_agent_hooks,
 };
 use zeroside_ast::{analyze_shell_command, extract_command_from_argv};
 use zeroside_core::{
@@ -922,6 +922,13 @@ fn handle_init(
                     entry.config_path.display()
                 );
             }
+            for entry in &entries {
+                if (entry.detected || entry.configured || !explicit_kinds.is_empty())
+                    && let Some(hint) = agent_hook_hint(entry.agent)
+                {
+                    println!("\nNote ({}): {hint}", entry.agent.as_str());
+                }
+            }
         }
         return Ok(());
     }
@@ -1023,6 +1030,11 @@ fn handle_init(
                 res.config_path.display(),
                 backup_note
             );
+        }
+        for res in &results {
+            if let Some(hint) = agent_hook_hint(res.agent) {
+                println!("\nNote ({}): {hint}", res.agent.as_str());
+            }
         }
     }
 
@@ -1278,7 +1290,59 @@ async fn handle_hook(cfg: &ZerosideConfig, db_path: &Path, agent: AgentKind, eve
             event.as_str()
         );
     }
-    println!("{{}}");
+    println!("{}", hook_stdout_response(agent, event));
+}
+
+fn hook_stdout_response(agent: AgentKind, event: HookEvent) -> &'static str {
+    match (agent, event) {
+        (AgentKind::Cursor, HookEvent::PreToolUse) => r#"{"permission":"allow"}"#,
+        _ => "{}",
+    }
+}
+
+const EPHEMERAL_PREFIX_ENV_KEYS: &[&str] = &[
+    "NPM_CONFIG_PREFIX",
+    "CARGO_INSTALL_ROOT",
+    "PNPM_HOME",
+    "BUN_INSTALL",
+    "UV_TOOL_DIR",
+    "PIPX_HOME",
+    "GOBIN",
+];
+
+fn env_points_into_prefix(prefix_dir: &Path) -> bool {
+    let canon_prefix = shared::canonicalize_lossy(prefix_dir);
+    EPHEMERAL_PREFIX_ENV_KEYS.iter().any(|key| {
+        let Some(val) = std::env::var_os(key).filter(|v| !v.is_empty()) else {
+            return false;
+        };
+        let env_path = PathBuf::from(val);
+        if env_path.starts_with(prefix_dir) {
+            return true;
+        }
+        shared::canonicalize_lossy(&env_path).starts_with(&canon_prefix)
+    })
+}
+
+fn detect_active_wrap_prefix(
+    ledger: &Ledger,
+    session_id: &str,
+    existing: Option<&GcRoot>,
+) -> Option<PathBuf> {
+    let wrap_sid = std::env::var(SESSION_ENV_KEY)
+        .ok()
+        .filter(|s| !s.is_empty())?;
+    let wrap_root = if wrap_sid == session_id {
+        existing.cloned()
+    } else {
+        ledger.get_root(&wrap_sid).ok().flatten()
+    };
+    let prefix = wrap_root.and_then(|r| r.prefix_dir)?;
+    if env_points_into_prefix(&prefix) {
+        Some(prefix)
+    } else {
+        None
+    }
 }
 
 async fn handle_hook_inner(
@@ -1317,15 +1381,62 @@ async fn handle_hook_inner(
                 .and_then(|r| r.repo_root.clone())
                 .or_else(|| shared::find_git_toplevel(&cwd));
 
-            let (tmp_dir, default_prefix) = shared::ensure_session_dirs(
-                &cfg.sessions_dir(),
-                &session_id,
-                cfg.ephemeral_prefix,
-            )?;
-            let prefix_dir = existing
-                .as_ref()
-                .and_then(|r| r.prefix_dir.clone())
-                .or(default_prefix);
+            let env_file = std::env::var("CLAUDE_ENV_FILE")
+                .ok()
+                .filter(|s| !s.is_empty());
+
+            let (tmp_dir, prefix_dir) = if let Some(wrap_prefix) =
+                detect_active_wrap_prefix(&ledger, &session_id, existing.as_ref())
+            {
+                let (tmp_dir, _) =
+                    shared::ensure_session_dirs(&cfg.sessions_dir(), &session_id, false)?;
+                if let Some(ref env_path) = env_file {
+                    let mut vars = vec![
+                        (SESSION_ENV_KEY.to_string(), session_id.clone()),
+                        ("TMPDIR".to_string(), tmp_dir.to_string_lossy().into_owned()),
+                    ];
+                    vars.extend(shared::build_ephemeral_prefix_vars(
+                        &wrap_prefix,
+                        std::env::var_os("PATH").as_deref(),
+                    ));
+                    if let Err(err) = zeroside_adapters::append_env_file(Path::new(env_path), &vars)
+                    {
+                        eprintln!("zeroside hook warning: failed to append CLAUDE_ENV_FILE: {err}");
+                    }
+                }
+                (tmp_dir, Some(wrap_prefix))
+            } else if let Some(ref env_path) = env_file {
+                let (tmp_dir, created_prefix) = shared::ensure_session_dirs(
+                    &cfg.sessions_dir(),
+                    &session_id,
+                    cfg.ephemeral_prefix,
+                )?;
+                let mut vars = vec![
+                    (SESSION_ENV_KEY.to_string(), session_id.clone()),
+                    ("TMPDIR".to_string(), tmp_dir.to_string_lossy().into_owned()),
+                ];
+                if let Some(ref prefix) = created_prefix {
+                    vars.extend(shared::build_ephemeral_prefix_vars(
+                        prefix,
+                        std::env::var_os("PATH").as_deref(),
+                    ));
+                }
+                match zeroside_adapters::append_env_file(Path::new(env_path), &vars) {
+                    Ok(()) => (tmp_dir, created_prefix),
+                    Err(err) => {
+                        eprintln!("zeroside hook warning: failed to append CLAUDE_ENV_FILE: {err}");
+                        if let Some(ref prefix) = created_prefix {
+                            let _ = std::fs::remove_dir_all(prefix);
+                        }
+                        (tmp_dir, None)
+                    }
+                }
+            } else {
+                let (tmp_dir, _) =
+                    shared::ensure_session_dirs(&cfg.sessions_dir(), &session_id, false)?;
+                (tmp_dir, None)
+            };
+            let _ = &tmp_dir;
 
             let detected_pid = detect_agent_ancestor_pid(agent, &input.raw);
             let root_pid = detected_pid.or_else(|| existing.as_ref().and_then(|r| r.root_pid));
@@ -1337,7 +1448,7 @@ async fn handle_hook_inner(
                 root_pid,
                 repo_root,
                 worktree_path: None,
-                prefix_dir: prefix_dir.clone(),
+                prefix_dir,
                 status: RootStatus::Active,
                 created_at: existing.as_ref().map(|r| r.created_at).unwrap_or(now),
                 last_seen_at: now,
@@ -1348,24 +1459,6 @@ async fn handle_hook_inner(
                 && let Some(start_time) = shared::get_pid_start_time(pid)
             {
                 let _ = ledger.set_root_pid_start_time(&session_id, start_time);
-            }
-
-            if let Ok(env_file) = std::env::var("CLAUDE_ENV_FILE")
-                && !env_file.is_empty()
-            {
-                let mut vars = vec![
-                    (SESSION_ENV_KEY.to_string(), session_id.clone()),
-                    ("TMPDIR".to_string(), tmp_dir.to_string_lossy().into_owned()),
-                ];
-                if let Some(ref prefix) = prefix_dir {
-                    vars.extend(shared::build_ephemeral_prefix_vars(
-                        prefix,
-                        std::env::var_os("PATH").as_deref(),
-                    ));
-                }
-                if let Err(err) = zeroside_adapters::append_env_file(Path::new(&env_file), &vars) {
-                    eprintln!("zeroside hook warning: failed to append CLAUDE_ENV_FILE: {err}");
-                }
             }
         }
         HookEvent::PreToolUse => {
@@ -1897,5 +1990,24 @@ mod tests {
             now - 10,
             now
         ));
+    }
+
+    #[test]
+    fn hook_stdout_response_emits_allow_only_for_cursor_pre_tool_use() {
+        assert_eq!(
+            hook_stdout_response(AgentKind::Cursor, HookEvent::PreToolUse),
+            r#"{"permission":"allow"}"#
+        );
+        for (agent, event) in [
+            (AgentKind::Cursor, HookEvent::SessionStart),
+            (AgentKind::Cursor, HookEvent::PostToolUse),
+            (AgentKind::Cursor, HookEvent::Stop),
+            (AgentKind::Cursor, HookEvent::SessionEnd),
+            (AgentKind::ClaudeCode, HookEvent::PreToolUse),
+            (AgentKind::Codex, HookEvent::PreToolUse),
+            (AgentKind::OpenCode, HookEvent::PreToolUse),
+        ] {
+            assert_eq!(hook_stdout_response(agent, event), "{}");
+        }
     }
 }

@@ -25,7 +25,7 @@ Environment variables:
 
 Examples:
   curl -fsSL https://raw.githubusercontent.com/zeroside-dev/zeroside/main/scripts/install.sh | sh
-  ZEROSIDE_VERSION=v0.3.0 ZEROSIDE_INSTALL_DIR=/usr/local/bin sh scripts/install.sh
+  ZEROSIDE_VERSION=v0.1.0 ZEROSIDE_INSTALL_DIR=/usr/local/bin sh scripts/install.sh
 EOF
 }
 

@@ -825,7 +825,9 @@ fn hook_malformed_json_is_non_blocking_and_lazy_pre_tool_creates_session_root() 
         ),
         "hook lazy cursor pre-tool-use",
     );
-    assert_eq!(pre_out.trim(), "{}");
+    let pre_json: Value =
+        serde_json::from_str(pre_out.trim()).expect("cursor pre-tool-use outputs valid JSON");
+    assert_eq!(pre_json, json!({ "permission": "allow" }));
 
     let ledger = Ledger::open(&state_dir.join("ledger.db")).unwrap();
     let root = ledger
@@ -1508,4 +1510,273 @@ fn git_safety_gate_protects_unmerged_without_upstream_and_locked_worktrees() {
         wt_locked.is_dir(),
         "Git Safety Gate must protect locked worktree without --force"
     );
+}
+
+#[test]
+fn session_start_only_persists_prefix_dir_when_env_is_genuinely_injected() {
+    let tmp = TempDir::new().expect("tempdir");
+    let fake_home = tmp.path().join("home");
+    let state_dir = tmp.path().join("state");
+    let cwd = tmp.path().join("work");
+    for d in [&fake_home, &state_dir, &cwd] {
+        fs::create_dir_all(d).expect("mkdir");
+    }
+
+    let state_str = state_dir.to_string_lossy().into_owned();
+    let base_envs = [("HOME", fake_home.as_os_str())];
+
+    // 1. Codex, Cursor, OpenCode, and Claude Code without CLAUDE_ENV_FILE or wrap:
+    // prefix_dir must be None in gc_roots and sessions/<id>/prefix must NOT be created.
+    for (agent_arg, sid) in [
+        ("codex", "sess-codex-no-env"),
+        ("cursor", "sess-cursor-no-env"),
+        ("opencode", "sess-opencode-no-env"),
+        ("claude-code", "sess-claude-no-env"),
+    ] {
+        let payload = json!({ "session_id": sid, "cwd": cwd }).to_string();
+        let out = assert_success(
+            &run_cli(
+                &[
+                    "--state-dir",
+                    &state_str,
+                    "hook",
+                    agent_arg,
+                    "session-start",
+                ],
+                &cwd,
+                &base_envs,
+                Some(&payload),
+            ),
+            &format!("session-start {agent_arg} without env"),
+        );
+        assert_eq!(out.trim(), "{}");
+
+        let ledger = Ledger::open(&state_dir.join("ledger.db")).unwrap();
+        let root = ledger
+            .get_root(sid)
+            .unwrap()
+            .expect("session-start created gc_root");
+        assert!(
+            root.prefix_dir.is_none(),
+            "{agent_arg} without env injection must store prefix_dir=None"
+        );
+        assert!(
+            state_dir.join("sessions").join(sid).join("tmp").is_dir(),
+            "{agent_arg} must create sessions/<id>/tmp"
+        );
+        assert!(
+            !state_dir.join("sessions").join(sid).join("prefix").exists(),
+            "{agent_arg} without env injection must not create sessions/<id>/prefix"
+        );
+    }
+
+    // 2. Claude Code with unwritable CLAUDE_ENV_FILE (pointing to an existing directory):
+    // append_env_file fails -> prefix_dir=None and empty prefix/ directory is removed.
+    let bad_env_dir = tmp.path().join("env-is-a-dir");
+    fs::create_dir_all(&bad_env_dir).unwrap();
+    let bad_claude_sid = "sess-claude-bad-env";
+    let bad_envs = [
+        ("HOME", fake_home.as_os_str()),
+        ("CLAUDE_ENV_FILE", bad_env_dir.as_os_str()),
+    ];
+    let bad_payload = json!({ "session_id": bad_claude_sid, "cwd": cwd }).to_string();
+    let bad_out = assert_success(
+        &run_cli(
+            &[
+                "--state-dir",
+                &state_str,
+                "hook",
+                "claude-code",
+                "session-start",
+            ],
+            &cwd,
+            &bad_envs,
+            Some(&bad_payload),
+        ),
+        "session-start claude-code with unwritable CLAUDE_ENV_FILE",
+    );
+    assert_eq!(bad_out.trim(), "{}");
+
+    let ledger = Ledger::open(&state_dir.join("ledger.db")).unwrap();
+    let bad_root = ledger.get_root(bad_claude_sid).unwrap().unwrap();
+    assert!(bad_root.prefix_dir.is_none());
+    assert!(
+        !state_dir
+            .join("sessions")
+            .join(bad_claude_sid)
+            .join("prefix")
+            .exists(),
+        "failed append_env_file must remove newly created prefix directory"
+    );
+    drop(ledger);
+
+    // 3. Inside `zeroside wrap`: agent's SessionStart stdin supplies a different UUID than
+    // ZEROSIDE_SESSION_ID; hook must reuse wrap's prefix_dir without creating a duplicate prefix/.
+    let inner_sid = "agent-inner-uuid-999";
+    let zeroside_exe = zeroside_bin();
+    let sid_file = cwd.join("wrap-sid.txt");
+    let wrap_script = format!(
+        "printf '%s' '{{\"session_id\":\"{inner_sid}\",\"cwd\":\"{}\"}}' | \"{zeroside_exe}\" --state-dir \"{}\" hook codex session-start && printf '%s' \"$ZEROSIDE_SESSION_ID\" > \"{}\"",
+        cwd.display(),
+        state_dir.display(),
+        sid_file.display(),
+    );
+    assert_success(
+        &run_cli(
+            &[
+                "--state-dir",
+                &state_str,
+                "wrap",
+                "--agent",
+                "codex",
+                "--no-cgroup",
+                "--",
+                "sh",
+                "-c",
+                &wrap_script,
+            ],
+            &cwd,
+            &base_envs,
+            None,
+        ),
+        "wrap invoking codex session-start with distinct agent uuid",
+    );
+    let wrap_sid = fs::read_to_string(&sid_file).expect("wrap sid written");
+    let wrap_sid = wrap_sid.trim();
+    assert!(!wrap_sid.is_empty());
+    assert_ne!(wrap_sid, inner_sid);
+
+    let ledger = Ledger::open(&state_dir.join("ledger.db")).unwrap();
+    let wrap_root = ledger.get_root(wrap_sid).unwrap().expect("wrap root");
+    let wrap_prefix = wrap_root.prefix_dir.expect("wrap has prefix_dir");
+    let inner_root = ledger
+        .get_root(inner_sid)
+        .unwrap()
+        .expect("inner session-start root");
+    assert_eq!(inner_root.prefix_dir.as_ref(), Some(&wrap_prefix));
+    assert!(
+        !state_dir
+            .join("sessions")
+            .join(inner_sid)
+            .join("prefix")
+            .exists(),
+        "SessionStart inside wrap must not create duplicate sessions/<agent-uuid>/prefix"
+    );
+}
+
+#[test]
+fn opencode_plugin_and_codex_trust_hints_behave_cleanly_in_isolated_home() {
+    let tmp = TempDir::new().expect("tempdir");
+    let fake_home = tmp.path().join("home");
+    let state_dir = tmp.path().join("state");
+    let cwd = tmp.path().join("work");
+    let oc_dir = fake_home.join(".config").join("opencode");
+    let codex_dir = fake_home.join(".codex");
+    for d in [&fake_home, &state_dir, &cwd, &oc_dir, &codex_dir] {
+        fs::create_dir_all(d).expect("mkdir");
+    }
+
+    let oc_cfg = oc_dir.join("opencode.json");
+    fs::write(
+        &oc_cfg,
+        r#"{
+  "$schema": "https://opencode.ai/config.json",
+  "hooks": {
+    "session.created": [{ "command": "zeroside hook opencode session-start" }]
+  }
+}"#,
+    )
+    .unwrap();
+
+    let state_str = state_dir.to_string_lossy().into_owned();
+    let envs = [("HOME", fake_home.as_os_str())];
+
+    // 1. init (human-readable) emits Codex `/hooks` trust hint and configures OpenCode plugin.
+    let init_human = assert_success(
+        &run_cli(&["--state-dir", &state_str, "init"], &cwd, &envs, None),
+        "init human-readable",
+    );
+    assert!(init_human.contains("/hooks"));
+    assert!(init_human.contains("zeroside wrap --agent codex -- codex"));
+
+    let oc_after: Value = serde_json::from_str(&fs::read_to_string(&oc_cfg).unwrap()).unwrap();
+    assert!(oc_after.get("hooks").is_none());
+    let plugin_path = oc_dir.join("plugins").join("zeroside.ts");
+    assert!(plugin_path.is_file());
+    let plugin_text = fs::read_to_string(&plugin_path).unwrap();
+    assert!(plugin_text.contains("ZerosidePlugin"));
+    assert!(plugin_text.contains("node:child_process"));
+
+    // 2. init --check --json remains strictly valid JSON and reports both configured.
+    let check_json_raw = assert_success(
+        &run_cli(
+            &["--state-dir", &state_str, "init", "--check", "--json"],
+            &cwd,
+            &envs,
+            None,
+        ),
+        "init --check --json",
+    );
+    let check_json: Vec<Value> = serde_json::from_str(&check_json_raw).unwrap();
+    for agent_name in ["codex", "open-code"] {
+        let entry = check_json
+            .iter()
+            .find(|e| e["agent"] == agent_name)
+            .expect("agent in check json");
+        assert_eq!(entry["configured"], true);
+        assert_eq!(entry["bin_exists"], true);
+    }
+
+    // 3. init --check (human) & doctor (human) emit `/hooks`, while doctor --json stays valid JSON.
+    let check_human = assert_success(
+        &run_cli(
+            &["--state-dir", &state_str, "init", "--check"],
+            &cwd,
+            &envs,
+            None,
+        ),
+        "init --check human",
+    );
+    assert!(check_human.contains("/hooks"));
+
+    let doctor_human = assert_success(
+        &run_cli(&["--state-dir", &state_str, "doctor"], &cwd, &envs, None),
+        "doctor human",
+    );
+    assert!(doctor_human.contains("/hooks"));
+
+    let doctor_json_raw = assert_success(
+        &run_cli(
+            &["--state-dir", &state_str, "doctor", "--json"],
+            &cwd,
+            &envs,
+            None,
+        ),
+        "doctor --json",
+    );
+    let doctor_json: Value = serde_json::from_str(&doctor_json_raw).unwrap();
+    assert_eq!(doctor_json["healthy"], true);
+
+    // 4. init --uninstall --agent opencode removes plugin even if opencode.json is deleted.
+    fs::remove_file(&oc_cfg).unwrap();
+    let uninst_raw = assert_success(
+        &run_cli(
+            &[
+                "--state-dir",
+                &state_str,
+                "init",
+                "--uninstall",
+                "--agent",
+                "opencode",
+                "--json",
+            ],
+            &cwd,
+            &envs,
+            None,
+        ),
+        "init --uninstall --agent opencode",
+    );
+    let uninst: Vec<Value> = serde_json::from_str(&uninst_raw).unwrap();
+    assert_eq!(uninst[0]["changed"], true);
+    assert!(!plugin_path.exists());
 }

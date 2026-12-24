@@ -23,7 +23,7 @@ Developers increasingly run multiple AI coding agents natively on their workstat
 
 ### Core Design Principles
 
-1. **Host-Native GC, Not a Security Sandbox**: `zeroside` is complementary to sandboxes. It is strictly **non-blocking** — it observes, routes ephemeral installs, and performs deterministic garbage collection without obstructing agent execution (errors during hooks warn to `stderr` and still exit `0` with `{}`).
+1. **Host-Native GC, Not a Security Sandbox**: `zeroside` is complementary to sandboxes. It is strictly **non-blocking** — it observes, routes ephemeral installs, and performs deterministic garbage collection without obstructing agent execution (errors during hooks warn to `stderr` and still exit `0` with `{}` or `{"permission":"allow"}` for Cursor `beforeShellExecution`).
 2. **Cross-Agent Neutrality**: One unified host ledger across Claude Code, Codex CLI, Cursor, OpenCode, and raw CLI wrappers (`zeroside wrap`).
 3. **Ledger-First & Reversible**: Never blindly `rm -rf` or `kill -9`. Every tracked side effect carries attribution confidence, risk level, crash-safe soft-delete quarantine (`~/.zeroside/trash/`), undo receipts, `ignore`/`unignore` suppression, and a `promote` path to graduate useful tools into permanent host installations.
 4. **Zero-Root, Userspace-Only**: Works out of the box on macOS and Linux without root privileges, kernel extensions, or Apple Endpoint Security entitlements.
@@ -157,7 +157,7 @@ Instead of a flat append-only log, `zeroside` models host state as a **directed 
 2. **Safe Parent-Agent PID Capture & Lazy `PreToolUse`**:
    - On `SessionStart` and `PreToolUse` hook invocations, `zeroside-adapters` checks explicit payload fields (`agent_pid` / `pid` / `parent_pid`), then `ZEROSIDE_AGENT_PID`, then walks up to 8 process ancestors via `sysinfo`.
    - Transient shells and wrappers (`sh`, `bash`, `zsh`, `dash`, `fish`, `ksh`, `env`, `sudo`, `timeout`, `zeroside`) are skipped; matching inspects only the normalized executable basename against known agent binaries (`claude`/`claude-code`, `codex`, `cursor`/`cursor-agent`, `opencode`), returning `None` when no agent ancestor is found.
-   - `SessionStart` and `wrap` persist `root_pid_start_time` in `gc_roots`. When `SessionStart` did not run beforehand (for example, hooks installed mid-session), a lazy `PreToolUse` initializes `sessions/<id>/tmp` only (`prefix_dir: None`) because `PreToolUse` cannot inject prefix env vars into an already-running parent shell; keeping `prefix_dir: None` ensures `DeclarativeProvider` snapshots the real global root instead of an empty unused prefix.
+   - `SessionStart` and `wrap` persist `root_pid_start_time` in `gc_roots`. `SessionStart` records `prefix_dir = Some(...)` only when ephemeral prefix env vars are actually injected into the session (`$CLAUDE_ENV_FILE` succeeded or already running inside `zeroside wrap`); otherwise `prefix_dir` remains `None` so global package snapshots inspect the real host root instead of an empty unused prefix. When `SessionStart` did not run beforehand (for example, hooks installed mid-session), a lazy `PreToolUse` likewise initializes `sessions/<id>/tmp` only (`prefix_dir: None`).
    - `zeroside wrap` intercepts `SIGINT`/`SIGTERM`, forwards the signal to the wrapped child, waits for exit, marks `RootStatus::Ended` or `Crashed`, and completes `diff_snapshots`.
 3. **Ephemeral Prefix Routing (Zero-Pollution Global Installs)**:
    - When enabled (`SessionStart` with `$CLAUDE_ENV_FILE`, or `zeroside wrap`), session initialization exports per-session prefix directories under `~/.zeroside/sessions/<sid>/prefix/` and prepends their bin directories to `PATH`:
@@ -192,9 +192,9 @@ Hook invocations sit on the tool-execution critical path, are strictly non-block
 | Agent | Integration Mechanism | Lifecycle Hooks | Env Injection |
 | :--- | :--- | :--- | :--- |
 | **Claude Code** | `~/.claude/settings.json` | `SessionStart`, `PreToolUse`, `PostToolUse`, `Stop`, `SessionEnd` | Writes session env exports to `$CLAUDE_ENV_FILE` during `SessionStart` |
-| **Codex CLI** | `~/.codex/hooks.json` | `SessionStart`, `PreToolUse`, `PostToolUse`, `Stop` | Hook metadata + prefix env via `zeroside wrap` or `mcp` |
-| **Cursor** | `~/.cursor/hooks.json` | `sessionStart`, `beforeShellExecution`, `afterShellExecution`, `stop`, `sessionEnd` | Hook JSON payload + `mcp` |
-| **OpenCode** | `~/.config/opencode/opencode.json` | `session.created`, `tool.execute.before`, `tool.execute.after`, `session.deleted` | Hook JSON payload + `mcp` |
+| **Codex CLI** | `~/.codex/hooks.json` (enable/trust via `/hooks` in Codex CLI) | `SessionStart`, `PreToolUse`, `PostToolUse`, `Stop` | Hook metadata (`prefix_dir: None`); prefix env via `zeroside wrap` or `mcp` |
+| **Cursor** | `~/.cursor/hooks.json` (`beforeShellExecution` returns `{"permission":"allow"}`) | `sessionStart`, `beforeShellExecution`, `afterShellExecution`, `stop`, `sessionEnd` | Hook JSON payload (`prefix_dir: None`) + `mcp` |
+| **OpenCode** | `~/.config/opencode/plugins/zeroside.ts` (cleans legacy `"hooks"` in `opencode.json`) | `event` (`session.created`, `session.deleted`), `tool.execute.before`, `tool.execute.after` | TS plugin `spawnSync` JSON payload (`prefix_dir: None`) + `mcp` |
 | **Other CLIs** | `zeroside wrap -- <cmd>` | Wrapper process lifecycle (forwards `SIGINT`/`SIGTERM`) | Inherited directly from wrapper process (+ Linux cgroup v2) |
 
 ---
@@ -367,21 +367,17 @@ zeroside/
 
 ---
 
-## 9. Release Evolution
+## 9. Initial Public Release (`0.1.0`)
 
-- **v0.1 — Zero-Setup GC**:
-  - `zeroside-core` GC Ownership Graph + SQLite WAL ledger + quarantine trash & undo.
-  - Native P0 providers (`process`, `worktree`, `docker`, `simulator`, `vm`, `temp`) and `scan` / `clean` / `undo`.
-- **v0.2 — Agent Workflow Hooks, Hardening & Ephemeral Toolchain**:
-  - `zeroside init` / `hook` for Claude Code, Codex CLI, Cursor, and OpenCode with safe parent-agent PID capture and `session_ttl_secs` stale hook reconciliation.
-  - `brush-parser` fast-path hook engine, Ephemeral Prefix routing, `zeroside promote` binary graduation to `~/.local/bin`, and `zeroside trash list|prune`.
-  - Declarative TOML provider engine (`brew`, `npm-global`, `pnpm-global`, `bun-global`, `uv-tool`, `pipx`, `cargo-install`, `go-install`, `curl-sh`) and `.zeroside.toml` repo overrides.
-- **v0.3 — Daemon, TUI, MCP & Release Automation**:
-  - `zeroside daemon` (`kqueue`/`pidfd` root watching, `flock` PID lockfile, NDJSON UDS IPC, Docker Events stream, grace-period safe GC, periodic trash pruning).
-  - `zeroside ui` interactive `ratatui` dashboard.
-  - `zeroside mcp` + `SKILL.md` (6 policy-safe tools) and `zeroside wrap` with Linux cgroups v2 (`systemd-run --user --scope`).
-  - GitHub Actions CI/Release workflows and `scripts/install.sh`.
-- **Production Hardening (Post-v0.3)**:
-  - SQLite v2 migrations under `BEGIN IMMEDIATE`, `root_pid_start_time` PID-reuse guards, `check_integrity`, exact `count_resources_by_state`, `prune_history` (`ledger_retention_days`), `ignore`/`unignore`, and crash-safe staged trash with incomplete entry recovery.
-  - `protected_worktrees` vs `stale_worktrees` separation across `worktree`, `process`, and `docker`; unmerged local commit & `locked` Git Safety Gate fixes; orphaned `agent/*` branch cleanup; Docker network cleanup & `compose_working_dir` attribution; `brew-cask` & `sh <(curl ...)` AST support; bounded provider timeouts.
-  - `zeroside doctor`, `zeroside init --uninstall` & completeness/binary `--check`, `zeroside daemon install|uninstall|service-status` (`launchd` / `systemd --user`), hardened IPC & `setsid`, `wrap` signal forwarding, non-blocking hooks, and full TUI overhaul (`g` grouping, `p` binary graduation, `i`/`u`/`?`, panic guard, responsive tabs).
+`zeroside` `0.1.0` consolidates the full host-native GC stack into a single initial public release:
+
+- **Core Engine & Safety Guarantees**:
+  - `zeroside-core` GC Ownership Graph + SQLite WAL v2 ledger under `BEGIN IMMEDIATE`, `root_pid_start_time` PID-reuse guards, `check_integrity`, exact `count_resources_by_state`, `prune_history` (`ledger_retention_days`), `ignore`/`unignore`, crash-safe staged quarantine trash with incomplete entry recovery, and `zeroside undo`.
+  - `PolicyEngine`, `protected_worktrees` vs `stale_worktrees` separation across `worktree`, `process`, and `docker` (with Fail-Closed git safety probing), unmerged local commit & `locked` Git Safety Gate, orphaned `agent/*` branch cleanup, Docker network & `compose_working_dir` attribution, and `.zeroside.toml` repo overrides.
+- **Agent Hooks, Ephemeral Toolchain & Providers**:
+  - `zeroside init` / `hook` for Claude Code, Codex CLI (`/hooks` trust flow), Cursor (`{"permission":"allow"}` for `beforeShellExecution`), and OpenCode (`~/.config/opencode/plugins/zeroside.ts`), with safe parent-agent PID capture, `session_ttl_secs` stale hook reconciliation, and injection-verified `prefix_dir` persistence.
+  - `brush-parser` fast-path hook engine (`brew-cask` & `sh <(curl ...)` AST support), Ephemeral Prefix routing, `zeroside promote` binary graduation to `~/.local/bin`, `zeroside trash list|prune`, and declarative TOML provider specs (`brew`, `brew-cask`, `npm-global`, `pnpm-global`, `bun-global`, `uv-tool`, `pipx`, `cargo-install`, `go-install`, `curl-sh`).
+- **Daemon, TUI, MCP & Release Automation**:
+  - `zeroside daemon` (`kqueue`/`pidfd` root watching, `flock` PID lockfile, `setsid` detachment, hardened `0600` NDJSON UDS IPC, Docker Events stream, grace-period safe GC, periodic trash/snapshot/ledger pruning) and `zeroside daemon install|uninstall|service-status` (`launchd` / `systemd --user`).
+  - `zeroside ui` interactive `ratatui` dashboard (`g` grouping, `p` binary graduation, `i`/`u`/`?`, panic guard, responsive tabs) and `zeroside doctor`.
+  - `zeroside mcp` + `SKILL.md` (6 policy-safe tools), `zeroside wrap` with signal forwarding and Linux cgroups v2 (`systemd-run --user --scope`), GitHub Actions CI/Release workflows (`v0.1.0`), and `scripts/install.sh`.

@@ -27,7 +27,42 @@ const DEFAULT_TEMP_PATTERNS: &[&str] = &[
     "*.cpuprofile",
 ];
 
-const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules", ".venv"];
+pub(crate) const SKIP_DIRS: &[&str] = &[
+    ".git",
+    "target",
+    "node_modules",
+    ".venv",
+    ".gradle",
+    "build",
+    "Pods",
+    "DerivedData",
+    ".next",
+    "dist",
+    ".nuxt",
+    ".output",
+    ".svelte-kit",
+    ".turbo",
+    ".cache",
+    "out",
+    "coverage",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".tox",
+    "venv",
+    ".direnv",
+    "vendor",
+];
+
+const GLOBAL_AGENT_TEMP_DIRS: &[(&str, &str)] = &[
+    ("codex", ".codex/.tmp"),
+    ("codex", ".codex/tmp"),
+    ("claude", ".claude/.tmp"),
+    ("claude", ".claude/tmp"),
+    ("cursor", ".cursor/.tmp"),
+    ("opencode", ".opencode/.tmp"),
+    ("t3", ".t3/.tmp"),
+];
 
 /// Provider for R3 temporary files/directories inside repositories/worktrees
 /// and ended session `tmp` / unpromoted `prefix` directories.
@@ -221,39 +256,92 @@ fn scan_temp_blocking_with_home(
         .unwrap_or_else(|_| home_dir.to_path_buf());
 
     let mut seen_roots: HashSet<PathBuf> = HashSet::new();
-    let mut walk_candidates: Vec<PathBuf> = Vec::new();
-    if let Some(ref repo) = ctx.repo_root {
-        walk_candidates.push(repo.clone());
-    }
-    for wt in &ctx.stale_worktrees {
-        walk_candidates.push(wt.clone());
-    }
-
-    for candidate in walk_candidates {
-        if !candidate.is_dir() {
-            continue;
+    if let Some(ref candidate) = ctx.repo_root
+        && candidate.is_dir()
+        && let Ok(meta) = fs::symlink_metadata(candidate)
+        && !meta.file_type().is_symlink()
+    {
+        let canonical = candidate
+            .canonicalize()
+            .unwrap_or_else(|_| candidate.clone());
+        if seen_roots.insert(canonical.clone())
+            && passes_repo_safety_guard(&canonical, ctx.explicit_repo, &canonical_home)
+        {
+            scan_repo_tree(&canonical, &patterns, &mut discovered);
         }
-        let Ok(meta) = fs::symlink_metadata(&candidate) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        let canonical = candidate.canonicalize().unwrap_or(candidate);
-        if !seen_roots.insert(canonical.clone()) {
-            continue;
-        }
-        if !passes_repo_safety_guard(&canonical, ctx.explicit_repo, &canonical_home) {
-            continue;
-        }
-        scan_repo_tree(&canonical, &patterns, &mut discovered);
     }
 
     if let Some(ref sessions_dir) = ctx.sessions_dir {
         scan_sessions_dir(sessions_dir, ctx, &mut discovered);
     }
 
+    if ctx.include_global_roots {
+        scan_global_agent_temp_dirs(home_dir, ctx, &mut discovered);
+    }
+
     Ok(discovered)
+}
+
+fn scan_global_agent_temp_dirs(
+    home_dir: &Path,
+    ctx: &ScanContext,
+    discovered: &mut Vec<DiscoveredResource>,
+) {
+    let mut seen_dirs = HashSet::new();
+    for (agent, rel) in GLOBAL_AGENT_TEMP_DIRS {
+        let dir = home_dir.join(rel);
+        let Ok(meta) = fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() || !ft.is_dir() {
+            continue;
+        }
+        let canonical = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+        if !seen_dirs.insert(canonical.clone()) {
+            continue;
+        }
+        if !dir_has_non_ignored_entries(&canonical) {
+            continue;
+        }
+        let target_key = canonical.to_string_lossy().into_owned();
+        if ctx.promoted_targets.contains(&target_key) {
+            continue;
+        }
+        let disk_bytes = measure_dir_bytes(&canonical);
+        discovered.push(DiscoveredResource {
+            provider: "temp".into(),
+            kind: ResourceKind::FsEntry,
+            target_key,
+            display_name: format!("{agent}:{rel}"),
+            trigger_cmd: None,
+            confidence: Confidence::Heuristic,
+            risk_level: RiskLevel::Low,
+            attribution: Attribution::Heuristic,
+            session_id: None,
+            memory_bytes: 0,
+            disk_bytes,
+            reason: format!("non-empty global {agent} temporary directory ({rel})"),
+            rollback_recipe: serde_json::json!({
+                "entity": "agent_tmp",
+                "path": canonical,
+                "agent": agent,
+            }),
+        });
+    }
+}
+
+fn dir_has_non_ignored_entries(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy() != ".DS_Store" {
+            return true;
+        }
+    }
+    false
 }
 
 fn passes_repo_safety_guard(dir: &Path, explicit_repo: bool, canonical_home: &Path) -> bool {
@@ -874,5 +962,125 @@ mod tests {
             .unwrap();
         assert_eq!(rcpt.status, ReceiptStatus::Success);
         assert!(!ro_dir.exists());
+    }
+
+    #[test]
+    fn skips_stale_worktrees_and_expanded_build_dirs() {
+        let tmp = TempDir::new().unwrap();
+        let fake_home = tmp.path().join("home");
+        let main_repo = tmp.path().join("main-repo");
+        let stale_wt = tmp.path().join("stale-wt");
+        fs::create_dir_all(&fake_home).unwrap();
+        fs::create_dir_all(&main_repo).unwrap();
+        fs::create_dir_all(&stale_wt).unwrap();
+
+        run_git(&main_repo, &["init", "-b", "main"]);
+        fs::write(main_repo.join("README.md"), "ok\n").unwrap();
+        run_git(&main_repo, &["add", "."]);
+        run_git(&main_repo, &["commit", "-m", "init"]);
+
+        for skip_dir in [
+            ".gradle",
+            "build",
+            "Pods",
+            "DerivedData",
+            ".next",
+            "dist",
+            ".nuxt",
+            ".output",
+            ".svelte-kit",
+            ".turbo",
+            ".cache",
+            "out",
+            "coverage",
+            "__pycache__",
+            ".pytest_cache",
+            ".mypy_cache",
+            ".tox",
+            "venv",
+            ".direnv",
+            "vendor",
+        ] {
+            let dir = main_repo.join(skip_dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("ignored.tmp"), "build artifact").unwrap();
+        }
+        fs::write(main_repo.join("real-root.tmp"), "should find").unwrap();
+
+        // Populate a stale worktree with temp files; TempFileProvider must NOT walk it.
+        run_git(&stale_wt, &["init", "-b", "main"]);
+        fs::write(stale_wt.join("stale-only.tmp"), "should not walk").unwrap();
+
+        let ctx = ScanContext {
+            repo_root: Some(main_repo.clone()),
+            stale_worktrees: vec![stale_wt.clone()],
+            include_global_roots: false,
+            ..Default::default()
+        };
+        let findings = scan_temp_blocking_with_home(&ctx, &fake_home).unwrap();
+        assert_eq!(findings.len(), 1, "got {findings:?}");
+        assert_eq!(findings[0].display_name, "real-root.tmp");
+    }
+
+    #[tokio::test]
+    async fn scans_global_agent_temp_dirs_and_cleans_via_trash() {
+        let tmp = TempDir::new().unwrap();
+        let fake_home = tmp.path().join("home");
+        let codex_tmp = fake_home.join(".codex/.tmp");
+        let claude_empty_tmp = fake_home.join(".claude/.tmp");
+        let cursor_tmp = fake_home.join(".cursor/.tmp");
+        fs::create_dir_all(&codex_tmp).unwrap();
+        fs::write(codex_tmp.join("bundle.tgz"), "temp data").unwrap();
+        fs::create_dir_all(&claude_empty_tmp).unwrap();
+        fs::create_dir_all(&cursor_tmp).unwrap();
+        fs::write(cursor_tmp.join("trace.log"), "cursor temp").unwrap();
+
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside_tmp");
+            fs::create_dir_all(&outside).unwrap();
+            fs::write(outside.join("keep.txt"), "do not touch").unwrap();
+            fs::create_dir_all(fake_home.join(".opencode")).unwrap();
+            std::os::unix::fs::symlink(&outside, fake_home.join(".opencode/.tmp")).unwrap();
+        }
+
+        let ctx_off = ScanContext {
+            include_global_roots: false,
+            ..Default::default()
+        };
+        assert!(
+            scan_temp_blocking_with_home(&ctx_off, &fake_home)
+                .unwrap()
+                .is_empty()
+        );
+
+        let ctx_on = ScanContext {
+            include_global_roots: true,
+            ..Default::default()
+        };
+        let findings = scan_temp_blocking_with_home(&ctx_on, &fake_home).unwrap();
+        let names: HashSet<String> = findings.iter().map(|f| f.display_name.clone()).collect();
+        assert!(names.contains("codex:.codex/.tmp"), "got {names:?}");
+        assert!(names.contains("cursor:.cursor/.tmp"), "got {names:?}");
+        assert!(!names.contains("claude:.claude/.tmp"), "got {names:?}");
+        assert!(!names.contains("opencode:.opencode/.tmp"), "got {names:?}");
+
+        let codex_item = findings
+            .iter()
+            .find(|f| f.display_name == "codex:.codex/.tmp")
+            .unwrap();
+        assert_eq!(codex_item.confidence, Confidence::Heuristic);
+        assert_eq!(codex_item.risk_level, RiskLevel::Low);
+        assert_eq!(codex_item.rollback_recipe["entity"], "agent_tmp");
+
+        let provider = TempFileProvider::new();
+        let cleanup_ctx = CleanupContext::new(tmp.path().join("trash"));
+        let rcpt = provider
+            .cleanup(&to_record(codex_item), CleanupMode::SoftTrash, &cleanup_ctx)
+            .await
+            .unwrap();
+        assert_eq!(rcpt.status, ReceiptStatus::Success);
+        assert!(rcpt.trash_path.is_some());
+        assert!(!codex_tmp.exists());
     }
 }

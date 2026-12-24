@@ -1,9 +1,10 @@
 use anyhow::Result;
 use serde::Serialize;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
-use zeroside_adapters::{AgentKind, HookStatusDetail, inspect_agent_hooks};
+use zeroside_adapters::{AgentKind, HookStatusDetail, agent_hook_hint, inspect_agent_hooks};
 use zeroside_core::{
     INTERNAL_ENV_KEY, Ledger, LedgerHealth, ResourceStateCounts, RootKind, RootStatus,
     TrashManager, ZerosideConfig, effective_home_dir,
@@ -184,7 +185,14 @@ pub async fn handle_doctor(
         return Ok(());
     }
 
-    println!(
+    print!("{}", format_doctor_report(&report));
+    Ok(())
+}
+
+pub(crate) fn format_doctor_report(report: &DoctorReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
         "zeroside doctor ({})",
         if report.healthy {
             "healthy"
@@ -192,8 +200,9 @@ pub async fn handle_doctor(
             "issues detected"
         }
     );
-    println!("  state_dir: {}", report.state_dir.display());
-    println!(
+    let _ = writeln!(out, "  state_dir: {}", report.state_dir.display());
+    let _ = writeln!(
+        out,
         "  config:    {} ({})",
         report.config.config_path.display(),
         if report.config.exists {
@@ -205,7 +214,8 @@ pub async fn handle_doctor(
 
     if report.ledger.exists {
         if let Some(ref health) = report.ledger.health {
-            println!(
+            let _ = writeln!(
+                out,
                 "  ledger:    {} (ok={}, v{}, mode={}, {}, active_unreachable={}, quarantined={}, promoted={}, cleaned={}, ignored={})",
                 report.ledger.db_path.display(),
                 health.ok,
@@ -219,31 +229,36 @@ pub async fn handle_doctor(
                 report.ledger.resource_counts.ignored,
             );
         } else if let Some(ref err) = report.ledger.error {
-            println!(
+            let _ = writeln!(
+                out,
                 "  ledger:    {} (error: {err})",
                 report.ledger.db_path.display()
             );
         }
     } else {
-        println!(
+        let _ = writeln!(
+            out,
             "  ledger:    {} (not initialized yet)",
             report.ledger.db_path.display()
         );
     }
 
-    println!(
+    let _ = writeln!(
+        out,
         "  trash:     {} ({} entries, {}, incomplete_staging={})",
         report.trash.trash_dir.display(),
         report.trash.entry_count,
         crate::shared::format_bytes(report.trash.total_bytes),
         report.trash.incomplete_staging_dirs
     );
-    println!(
+    let _ = writeln!(
+        out,
         "  snapshots: {} ({} file(s))",
         report.snapshots.snapshots_dir.display(),
         report.snapshots.file_count
     );
-    println!(
+    let _ = writeln!(
+        out,
         "  daemon:    {} (socket={})",
         if report.daemon.running {
             format!(
@@ -259,7 +274,8 @@ pub async fn handle_doctor(
         },
         report.daemon.socket_path.display()
     );
-    println!(
+    let _ = writeln!(
+        out,
         "  service:   {:?} ({}, {})",
         report.service.backend,
         if report.service.installed {
@@ -270,9 +286,10 @@ pub async fn handle_doctor(
         report.service.unit_path.display()
     );
 
-    println!("  hooks:");
+    let _ = writeln!(out, "  hooks:");
     for hook in &report.agent_hooks {
-        println!(
+        let _ = writeln!(
+            out,
             "    - {:<11} detected={:<5} configured={:<5} ({}/{}) bin_ok={:<5} {}",
             hook.agent.as_str(),
             hook.detected,
@@ -282,9 +299,14 @@ pub async fn handle_doctor(
             hook.bin_exists,
             hook.config_path.display()
         );
+        if (hook.detected || hook.configured)
+            && let Some(hint) = agent_hook_hint(hook.agent)
+        {
+            let _ = writeln!(out, "      note: {hint}");
+        }
     }
 
-    println!("  tools:");
+    let _ = writeln!(out, "  tools:");
     for tool in &report.tools {
         let status = if tool.timed_out {
             "timeout".to_string()
@@ -295,10 +317,10 @@ pub async fn handle_doctor(
         } else {
             "not found".to_string()
         };
-        println!("    - {:<10} {}", tool.name, status);
+        let _ = writeln!(out, "    - {:<10} {}", tool.name, status);
     }
 
-    Ok(())
+    out
 }
 
 fn inspect_ledger(db_path: &Path) -> LedgerCheck {
@@ -589,5 +611,15 @@ mod tests {
         assert!(claude_hook.configured);
         assert!(claude_hook.bin_exists);
         assert!(populated.tools.iter().any(|t| t.name == "git"));
+
+        // 3. Codex detected -> human-readable doctor output includes `/hooks` trust hint.
+        let codex_cfg = fake_home.join(".codex").join("hooks.json");
+        install_agent_hooks(AgentKind::Codex, &codex_cfg, exe.to_str().unwrap()).unwrap();
+        let with_codex = run_doctor_with_home(&cfg, &db_path, &trash_dir, &fake_home)
+            .await
+            .unwrap();
+        let human = format_doctor_report(&with_codex);
+        assert!(human.contains("/hooks"));
+        assert!(human.contains("zeroside wrap --agent codex -- codex"));
     }
 }

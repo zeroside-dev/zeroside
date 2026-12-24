@@ -116,7 +116,7 @@ Restore a soft-trashed file/directory, re-insert a reverted Shell RC hunk, remov
 
 Notes on `wrap`, `hook`, and `daemon`:
 - `zeroside wrap` isolates installs into per-session prefixes (`NPM_CONFIG_PREFIX`, `PNPM_HOME`, `BUN_INSTALL`, `CARGO_INSTALL_ROOT`, `UV_TOOL_DIR`, `UV_TOOL_BIN_DIR`, `PIPX_HOME`, `PIPX_BIN_DIR`, `GOBIN`, `XDG_BIN_HOME`), forwards `SIGINT`/`SIGTERM` cleanly to the wrapped child, and on Linux when `systemd-run --user --scope` is available, launches the command inside a `zeroside-<session_id>.scope` cgroup v2 scope (disable with `--no-cgroup`).
-- `zeroside hook` is strictly non-blocking (errors warn to `stderr` and exit `0` with `{}`).
+- `zeroside hook` is strictly non-blocking (errors warn to `stderr` and exit `0` with `{}`, or `{"permission":"allow"}` for Cursor `beforeShellExecution`).
 - `zeroside daemon` watches active session PIDs (`kqueue` `EVFILT_PROC` on macOS, `pidfd` with polling fallback on Linux) with `root_pid_start_time` reuse guards, optionally listens to Docker Engine events, links session `repo_root` worktrees for `process`/`docker` safety without walking whole repos for `temp`, performs grace-period policy-safe `SoftTrash` GC (`AutoClean` / `SoftTrash` only), and periodically prunes expired trash, incomplete staging dirs, stale snapshots, and old ledger history (`ledger_retention_days`).
 
 ---

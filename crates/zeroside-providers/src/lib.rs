@@ -35,6 +35,12 @@ pub struct ScanContext {
     pub repo_root: Option<PathBuf>,
     pub explicit_repo: bool,
     pub active_session_ids: Vec<String>,
+    /// Live `(root_pid, root_pid_start_time)` pairs for active sessions so `ProcessProvider`
+    /// never flags active agent processes, their descendants (e.g. MCP servers), or ancestors.
+    pub active_root_pids: Vec<(u32, Option<u64>)>,
+    /// Worktree directories currently in use by active sessions (or owned by active GC roots)
+    /// so `WorktreeProvider`, `ProcessProvider`, and `DockerProvider` never treat them as stale.
+    pub active_worktrees: Vec<PathBuf>,
     /// When true, scans host-wide agent worktree directories, sibling workspace repos with
     /// secondary worktrees, and ephemeral agent caches.
     pub include_global_roots: bool,

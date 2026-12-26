@@ -4,14 +4,22 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use zeroside_core::{
-    Attribution, CleanupAction, CleanupMode, CleanupReceipt, DiscoveredResource, INTERNAL_ENV_KEY,
-    Ledger, PolicyDecision, PolicyEngine, ReceiptStatus, ResourceKind, ResourceRecord,
-    ResourceState, RestoreOutcome, RiskLevel, RootStatus, TrashManager, ZerosideConfig,
-    now_unix_secs,
+    Attribution, CleanupAction, CleanupMode, CleanupReceipt, Confidence, DiscoveredResource,
+    GcRoot, INTERNAL_ENV_KEY, Ledger, PolicyDecision, PolicyEngine, ReceiptStatus, ResourceKind,
+    ResourceRecord, ResourceState, RestoreOutcome, RiskLevel, RootKind, RootStatus, TrashManager,
+    ZerosideConfig, now_unix_secs,
 };
+use zeroside_providers::process::ActiveRuntimeGuard;
 use zeroside_providers::{CleanupContext, ProviderRegistry, ScanContext};
 
 pub(crate) use zeroside_providers::process::{get_pid_start_time, is_pid_alive_with_start};
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ActiveScanState {
+    pub active_session_ids: Vec<String>,
+    pub active_root_pids: Vec<(u32, Option<u64>)>,
+    pub active_worktrees: Vec<PathBuf>,
+}
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ScanAssemblyOptions<'a> {
@@ -34,6 +42,7 @@ pub(crate) struct CleanCandidateFilter<'a> {
     pub session_id: Option<&'a str>,
     pub resource_id: Option<&'a str>,
     pub repo_filter: Option<&'a Path>,
+    pub force: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -96,21 +105,7 @@ pub(crate) fn collect_pinned_set(ledger: &Ledger, cfg: &ZerosideConfig) -> Resul
 }
 
 pub(crate) fn sanitize_filename_part(s: &str) -> String {
-    let cleaned: String = s
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
-        "default".to_string()
-    } else {
-        cleaned
-    }
+    zeroside_core::sanitize_session_dir_name(s)
 }
 
 pub(crate) fn ensure_session_dirs(
@@ -224,6 +219,186 @@ pub(crate) fn find_git_toplevel(dir: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Resolves `dir` into `(repo_root, worktree_path)`:
+/// - For a linked git worktree, `repo_root` is the parent common repository root and
+///   `worktree_path` is the linked worktree checkout root.
+/// - For a standalone git checkout inside an agent worktree directory, both `repo_root`
+///   and `worktree_path` point to that checkout root.
+/// - For an ordinary primary repository checkout, `repo_root` is `Some(toplevel)` and
+///   `worktree_path` is `None`.
+pub(crate) fn resolve_git_context(dir: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
+    let Some(toplevel) = find_git_toplevel(dir) else {
+        return (None, None);
+    };
+    if let Some(common_repo) = zeroside_providers::worktree::git_common_repo_root(&toplevel) {
+        return (Some(common_repo), Some(toplevel));
+    }
+    if let Some(wt_root) =
+        zeroside_providers::worktree::find_enclosing_agent_worktree_root(&toplevel)
+    {
+        return (Some(toplevel), Some(wt_root));
+    }
+    (Some(toplevel), None)
+}
+
+/// Extracts an effective worktree path from a `GcRoot`, including legacy rows that stored
+/// a linked/agent worktree path inside `repo_root` with `worktree_path = None`.
+pub(crate) fn extract_worktree_from_root(root: &GcRoot) -> Option<PathBuf> {
+    if let Some(ref wt) = root.worktree_path {
+        return Some(wt.clone());
+    }
+    let repo_root = root.repo_root.as_ref()?;
+    zeroside_providers::worktree::find_enclosing_agent_worktree_root(repo_root)
+}
+
+fn collect_ledger_active_state(ledger: &Ledger) -> Result<ActiveScanState> {
+    let active_roots = ledger.list_roots(Some(RootStatus::Active))?;
+    let mut active_session_ids = Vec::new();
+    let mut seen_wts = HashSet::new();
+    let mut active_worktrees = Vec::new();
+
+    for root in &active_roots {
+        if root.kind == RootKind::Session {
+            active_session_ids.push(root.id.clone());
+        }
+        if let Some(wt) = extract_worktree_from_root(root) {
+            let canon = canonicalize_lossy(&wt);
+            if seen_wts.insert(canon) {
+                active_worktrees.push(wt);
+            }
+        }
+    }
+
+    for wt in ledger.list_active_owned_worktrees()? {
+        let canon = canonicalize_lossy(&wt);
+        if seen_wts.insert(canon) {
+            active_worktrees.push(wt);
+        }
+    }
+
+    let active_root_pids = ledger.list_active_root_pids()?;
+    Ok(ActiveScanState {
+        active_session_ids,
+        active_root_pids,
+        active_worktrees,
+    })
+}
+
+/// Collects active session IDs, live `(root_pid, root_pid_start_time)` pairs, and active
+/// worktree roots from both `ledger` and live coding agent process trees (including
+/// `--resume=<sid>` / `--session-id=<sid>` / `ZEROSIDE_SESSION_ID=<sid>` sessions whose
+/// `SessionStart` hook has not yet completed).
+pub(crate) fn collect_active_scan_state(ledger: &Ledger) -> Result<ActiveScanState> {
+    let mut state = collect_ledger_active_state(ledger)?;
+    let guard = ActiveRuntimeGuard::capture(
+        &state.active_root_pids,
+        &state.active_session_ids,
+        &state.active_worktrees,
+    );
+
+    let mut seen_sids: HashSet<String> = state.active_session_ids.iter().cloned().collect();
+    for sid in guard.active_session_ids {
+        if seen_sids.insert(sid.clone()) {
+            state.active_session_ids.push(sid);
+        }
+    }
+
+    let mut seen_wts: HashSet<PathBuf> = state
+        .active_worktrees
+        .iter()
+        .map(|p| canonicalize_lossy(p))
+        .collect();
+    for wt in guard.active_worktree_roots {
+        let canon = canonicalize_lossy(&wt);
+        if seen_wts.insert(canon) {
+            state.active_worktrees.push(wt);
+        }
+    }
+
+    Ok(state)
+}
+
+pub(crate) fn capture_active_runtime_guard(ledger: &Ledger) -> Result<ActiveRuntimeGuard> {
+    let state = collect_ledger_active_state(ledger)?;
+    Ok(ActiveRuntimeGuard::capture(
+        &state.active_root_pids,
+        &state.active_session_ids,
+        &state.active_worktrees,
+    ))
+}
+
+pub(crate) fn is_active_protected_record(rec: &ResourceRecord, guard: &ActiveRuntimeGuard) -> bool {
+    match rec.kind {
+        ResourceKind::Worktree => {
+            let wt = rec
+                .rollback_recipe
+                .get("worktree_path")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&rec.target_key);
+            guard.protects_worktree(Path::new(wt))
+        }
+        ResourceKind::Process => {
+            if let Some(pid) = rec
+                .rollback_recipe
+                .get("pid")
+                .and_then(|v| v.as_u64())
+                .and_then(|p| u32::try_from(p).ok())
+                && guard.protects_pid(pid)
+            {
+                return true;
+            }
+            if let Some(cwd) = rec.rollback_recipe.get("cwd").and_then(|v| v.as_str())
+                && guard.protects_path(Path::new(cwd))
+                && (rec.confidence != Confidence::Exact || rec.risk_level != RiskLevel::High)
+            {
+                return true;
+            }
+            false
+        }
+        ResourceKind::Container => {
+            let wd = rec
+                .rollback_recipe
+                .get("compose_working_dir")
+                .or_else(|| rec.rollback_recipe.get("working_dir"))
+                .and_then(|v| v.as_str());
+            wd.is_some_and(|dir| {
+                guard.protects_path(Path::new(dir))
+                    && (rec.confidence != Confidence::Exact || rec.risk_level != RiskLevel::High)
+            })
+        }
+        ResourceKind::FsEntry => {
+            let entity = rec
+                .rollback_recipe
+                .get("entity")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if matches!(entity, "session_tmp" | "session_prefix")
+                && let Some(sid) = rec
+                    .rollback_recipe
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                && guard.protects_session(sid)
+            {
+                return true;
+            }
+            if let Some(path) = rec
+                .rollback_recipe
+                .get("path")
+                .and_then(|v| v.as_str())
+                .or_else(|| {
+                    matches!(entity, "temp_file" | "temp_dir").then_some(rec.target_key.as_str())
+                })
+                && !path.is_empty()
+                && guard.protects_fs_path(Path::new(path))
+            {
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn exit_status_to_root_and_code(status: std::process::ExitStatus) -> (RootStatus, i32) {
     if let Some(code) = status.code() {
         (RootStatus::Ended, code)
@@ -308,26 +483,7 @@ pub(crate) fn is_stale_missing_resource(rec: &ResourceRecord) -> bool {
 }
 
 pub(crate) fn canonicalize_lossy(path: &Path) -> PathBuf {
-    if let Ok(canon) = path.canonicalize() {
-        return canon;
-    }
-    let mut missing_tail = Vec::new();
-    let mut cur = path;
-    while let Some(name) = cur.file_name() {
-        missing_tail.push(name.to_os_string());
-        let Some(parent) = cur.parent() else {
-            break;
-        };
-        if let Ok(canon_parent) = parent.canonicalize() {
-            let mut full = canon_parent;
-            for part in missing_tail.into_iter().rev() {
-                full.push(part);
-            }
-            return full;
-        }
-        cur = parent;
-    }
-    path.to_path_buf()
+    zeroside_providers::worktree::canonicalize_lossy(path)
 }
 
 pub(crate) fn matches_repo_filter(rec: &ResourceRecord, repo_filter: &Path) -> bool {
@@ -441,8 +597,12 @@ pub(crate) fn should_include_persisted_record(
     provider_filters: &[String],
     repo_filter: Option<&Path>,
     include_global: bool,
+    active_guard: Option<&ActiveRuntimeGuard>,
 ) -> bool {
     if is_pinned_record(rec, pinned_set) {
+        return false;
+    }
+    if active_guard.is_some_and(|g| is_active_protected_record(rec, g)) {
         return false;
     }
     if !provider_filters.is_empty() && !provider_filters.iter().any(|p| p == &rec.provider) {
@@ -576,11 +736,7 @@ pub(crate) async fn run_host_scan(
     include_global_roots: bool,
     provider_filters: &[String],
 ) -> Result<Vec<DiscoveredResource>> {
-    let active_session_ids = ledger
-        .list_roots(Some(RootStatus::Active))?
-        .into_iter()
-        .map(|r| r.id)
-        .collect();
+    let active_state = collect_active_scan_state(ledger)?;
 
     let (mut promoted_targets, promoted_prefix_dirs) = ledger.list_promoted_targets()?;
     for pinned in &cfg.pinned_targets {
@@ -592,7 +748,9 @@ pub(crate) async fn run_host_scan(
     let ctx = ScanContext {
         repo_root,
         explicit_repo,
-        active_session_ids,
+        active_session_ids: active_state.active_session_ids,
+        active_root_pids: active_state.active_root_pids,
+        active_worktrees: active_state.active_worktrees,
         include_global_roots,
         workspace_dirs,
         stale_worktrees: Vec::new(),
@@ -621,6 +779,7 @@ pub(crate) fn assemble_scan_records(
     opts: ScanAssemblyOptions<'_>,
 ) -> Result<ScanAssemblyResult> {
     let pinned_set = collect_pinned_set(ledger, cfg)?;
+    let active_guard = capture_active_runtime_guard(ledger)?;
     let fresh_records = if opts.no_save {
         None
     } else {
@@ -683,6 +842,7 @@ pub(crate) fn assemble_scan_records(
             opts.provider_filters,
             opts.repo_filter,
             opts.include_global,
+            Some(&active_guard),
         ) {
             continue;
         }
@@ -711,6 +871,7 @@ pub(crate) fn assemble_clean_candidates(
     filter: CleanCandidateFilter<'_>,
 ) -> Result<Vec<ResourceRecord>> {
     let pinned_set = collect_pinned_set(ledger, cfg)?;
+    let active_guard = capture_active_runtime_guard(ledger)?;
 
     let mut candidates: Vec<ResourceRecord> = if let Some(query) = filter.resource_id {
         match ledger.find_resource(query)? {
@@ -727,6 +888,9 @@ pub(crate) fn assemble_clean_candidates(
         if is_pinned_record(rec, &pinned_set)
             || matches!(rec.state, ResourceState::Promoted | ResourceState::Ignored)
         {
+            return false;
+        }
+        if !filter.force && is_active_protected_record(rec, &active_guard) {
             return false;
         }
         if !filter.provider_filters.is_empty()
@@ -1416,5 +1580,107 @@ mod tests {
         assert_eq!(rec.state, ResourceState::Active);
         let rcpt = ledger.get_receipt(&rcpt_id).unwrap().unwrap();
         assert_eq!(rcpt.status, ReceiptStatus::Undone);
+    }
+
+    #[test]
+    fn is_active_protected_record_protects_temp_entries_inside_active_worktrees() {
+        let tmp = TestDir::new();
+        let repo = tmp.path().join("repo");
+        let active_wt = repo.join(".agents").join("worktrees").join("dsh-active");
+        let stale_wt = repo.join(".agents").join("worktrees").join("dsh-stale");
+        std::fs::create_dir_all(&active_wt).unwrap();
+        std::fs::create_dir_all(&stale_wt).unwrap();
+
+        let guard = ActiveRuntimeGuard {
+            protected_pids: HashSet::new(),
+            active_worktree_roots: vec![canonicalize_lossy(&active_wt)],
+            active_session_ids: HashSet::from([
+                "sess-live".to_string(),
+                "claude:sess/42".to_string(),
+            ]),
+        };
+
+        let make_fs = |path: &Path, recipe: serde_json::Value| ResourceRecord {
+            id: new_id(),
+            provider: "temp".into(),
+            kind: ResourceKind::FsEntry,
+            target_key: path.to_string_lossy().into_owned(),
+            display_name: "tmp".into(),
+            trigger_cmd: None,
+            confidence: Confidence::High,
+            risk_level: RiskLevel::Low,
+            state: ResourceState::Active,
+            memory_bytes: 0,
+            disk_bytes: 16,
+            rollback_recipe: recipe,
+            created_at: 0,
+            updated_at: 0,
+        };
+
+        let active_file = active_wt.join("scratch.tmp");
+        let active_dir = active_wt.join(".tmp");
+        let stale_file = stale_wt.join("scratch.tmp");
+        let primary_file = repo.join("scratch.tmp");
+
+        assert!(is_active_protected_record(
+            &make_fs(
+                &active_file,
+                serde_json::json!({ "entity": "temp_file", "path": active_file }),
+            ),
+            &guard
+        ));
+        assert!(is_active_protected_record(
+            &make_fs(&active_dir, serde_json::json!({ "entity": "temp_dir" })),
+            &guard
+        ));
+        assert!(!is_active_protected_record(
+            &make_fs(
+                &stale_file,
+                serde_json::json!({ "entity": "temp_file", "path": stale_file }),
+            ),
+            &guard
+        ));
+        assert!(!is_active_protected_record(
+            &make_fs(
+                &primary_file,
+                serde_json::json!({ "entity": "temp_file", "path": primary_file }),
+            ),
+            &guard
+        ));
+        assert!(is_active_protected_record(
+            &make_fs(
+                &tmp.path().join("sessions/sess-live/tmp"),
+                serde_json::json!({
+                    "entity": "session_tmp",
+                    "path": tmp.path().join("sessions/sess-live/tmp"),
+                    "session_id": "sess-live",
+                }),
+            ),
+            &guard
+        ));
+        // Sanitized directory session_id (`claude_sess_42`) matches active `"claude:sess/42"`:
+        assert!(is_active_protected_record(
+            &make_fs(
+                &tmp.path().join("sessions/claude_sess_42/tmp"),
+                serde_json::json!({
+                    "entity": "session_tmp",
+                    "path": tmp.path().join("sessions/claude_sess_42/tmp"),
+                    "session_id": "claude_sess_42",
+                }),
+            ),
+            &guard
+        ));
+        // Ancestor directory enclosing an active worktree must also be protected from deletion:
+        let enclosing_wt_parent = repo.join(".agents");
+        assert!(is_active_protected_record(
+            &make_fs(
+                &enclosing_wt_parent,
+                serde_json::json!({
+                    "entity": "temp_dir",
+                    "path": enclosing_wt_parent,
+                }),
+            ),
+            &guard
+        ));
     }
 }

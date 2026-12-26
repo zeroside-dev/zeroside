@@ -1192,6 +1192,15 @@ pub fn find_agent_ancestor_pid_in_chain(
     start_pid: u32,
     processes: &[ProcessAncestorInfo],
 ) -> Option<u32> {
+    find_agent_ancestor_pid_in_chain_with_exe(agent, start_pid, processes, &HashMap::new())
+}
+
+fn find_agent_ancestor_pid_in_chain_with_exe(
+    agent: AgentKind,
+    start_pid: u32,
+    processes: &[ProcessAncestorInfo],
+    exe_by_pid: &HashMap<u32, String>,
+) -> Option<u32> {
     if start_pid <= 1 {
         return None;
     }
@@ -1208,21 +1217,51 @@ pub fn find_agent_ancestor_pid_in_chain(
             break;
         };
 
+        let argv0 = extract_argv0(&proc_info.cmd);
         let name_base = normalize_exe_basename(&proc_info.name);
-        let cmd_base = extract_argv0(&proc_info.cmd).and_then(normalize_exe_basename);
+        let cmd_base = argv0.as_deref().and_then(normalize_exe_basename);
+        let exe_path = exe_by_pid.get(&proc_info.pid).map(String::as_str);
+        let exe_base = exe_path.and_then(normalize_exe_basename);
+
+        if name_base.as_deref().is_some_and(is_test_runner_boundary)
+            || cmd_base.as_deref().is_some_and(is_test_runner_boundary)
+            || exe_base.as_deref().is_some_and(is_test_runner_boundary)
+        {
+            break;
+        }
 
         let is_wrapper = name_base.as_deref().is_some_and(is_transient_wrapper_exe)
-            || cmd_base.as_deref().is_some_and(is_transient_wrapper_exe);
+            || cmd_base.as_deref().is_some_and(is_transient_wrapper_exe)
+            || exe_base.as_deref().is_some_and(is_transient_wrapper_exe);
 
-        if !is_wrapper
-            && (name_base
+        if !is_wrapper {
+            let direct_match = name_base
                 .as_deref()
                 .is_some_and(|b| matches_agent_exe(agent, b))
                 || cmd_base
                     .as_deref()
-                    .is_some_and(|b| matches_agent_exe(agent, b)))
-        {
-            return Some(proc_info.pid);
+                    .is_some_and(|b| matches_agent_exe(agent, b))
+                || exe_base
+                    .as_deref()
+                    .is_some_and(|b| matches_agent_exe(agent, b))
+                || argv0
+                    .as_deref()
+                    .is_some_and(|a0| matches_agent_argv0_path(agent, a0))
+                || exe_path.is_some_and(|ep| matches_agent_argv0_path(agent, ep));
+
+            let is_bun = matches!(name_base.as_deref(), Some("bun"))
+                || matches!(cmd_base.as_deref(), Some("bun"))
+                || matches!(exe_base.as_deref(), Some("bun"));
+            let runtime_script_match =
+                (is_js_or_cursor_runtime(agent, name_base.as_deref(), cmd_base.as_deref())
+                    || exe_base.as_deref().is_some_and(is_js_runtime_basename))
+                    && extract_js_runtime_script_arg(&proc_info.cmd, is_bun)
+                        .as_deref()
+                        .is_some_and(|script| matches_runtime_script_for_agent(agent, script));
+
+            if direct_match || runtime_script_match {
+                return Some(proc_info.pid);
+            }
         }
 
         if proc_info.ppid == current_pid {
@@ -1260,7 +1299,9 @@ pub fn detect_agent_ancestor_pid(agent: AgentKind, raw_payload: &Value) -> Optio
 
 fn detect_agent_ancestor_pid_live(agent: AgentKind) -> Option<u32> {
     let mut sys = System::new().ok()?;
-    let refresh = ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always);
+    let refresh = ProcessRefreshKind::nothing()
+        .with_cmd(UpdateKind::Always)
+        .with_exe(UpdateKind::Always);
     for attempt in 0..6u64 {
         sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
         if !sys.processes().is_empty() {
@@ -1281,6 +1322,7 @@ fn detect_agent_ancestor_pid_live(agent: AgentKind) -> Option<u32> {
     }
 
     let mut chain = Vec::with_capacity(MAX_ANCESTOR_HOPS);
+    let mut exe_by_pid = HashMap::with_capacity(MAX_ANCESTOR_HOPS);
     let mut visited = HashSet::new();
     let mut current_pid = start_pid;
 
@@ -1292,6 +1334,12 @@ fn detect_agent_ancestor_pid_live(agent: AgentKind) -> Option<u32> {
             break;
         };
         let ppid = proc_.parent().map(|p| p.as_u32()).unwrap_or(0);
+        if let Some(exe) = proc_.exe() {
+            let exe_s = exe.to_string_lossy().into_owned();
+            if !exe_s.is_empty() {
+                exe_by_pid.insert(current_pid, exe_s);
+            }
+        }
         chain.push(ProcessAncestorInfo {
             pid: current_pid,
             ppid,
@@ -1304,7 +1352,7 @@ fn detect_agent_ancestor_pid_live(agent: AgentKind) -> Option<u32> {
         current_pid = ppid;
     }
 
-    find_agent_ancestor_pid_in_chain(agent, start_pid, &chain)
+    find_agent_ancestor_pid_in_chain_with_exe(agent, start_pid, &chain, &exe_by_pid)
 }
 
 fn parse_valid_pid_value(val: &Value) -> Option<u32> {
@@ -1325,14 +1373,19 @@ fn format_sysinfo_cmd(cmd: &[OsString]) -> String {
             out.push(' ');
         }
         let s = part.to_string_lossy();
-        if idx == 0
-            && s.chars().any(char::is_whitespace)
-            && !s.starts_with('"')
-            && !s.starts_with('\'')
+        if s.is_empty()
+            || s.chars()
+                .any(|ch| ch.is_whitespace() || ch == '"' || ch == '\'')
         {
-            out.push('"');
-            out.push_str(&s);
-            out.push('"');
+            out.push('\'');
+            for ch in s.chars() {
+                if ch == '\'' {
+                    out.push_str("'\\''");
+                } else {
+                    out.push(ch);
+                }
+            }
+            out.push('\'');
         } else {
             out.push_str(&s);
         }
@@ -1340,23 +1393,162 @@ fn format_sysinfo_cmd(cmd: &[OsString]) -> String {
     out
 }
 
-fn extract_argv0(cmd: &str) -> Option<&str> {
-    let trimmed = cmd.trim_start();
+fn extract_argv0(cmd: &str) -> Option<String> {
+    next_shell_token(cmd).map(|(tok, _)| tok)
+}
+
+fn next_shell_token(input: &str) -> Option<(String, &str)> {
+    let trimmed = input.trim_start();
     if trimmed.is_empty() {
         return None;
     }
-    let mut chars = trimmed.char_indices();
-    let (_, first) = chars.next()?;
-    if first == '"' || first == '\'' {
-        if let Some((end_idx, _)) = chars.find(|&(_, ch)| ch == first) {
-            return Some(&trimmed[1..end_idx]);
+
+    let mut token = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = trimmed.char_indices().peekable();
+    let mut end_offset = trimmed.len();
+
+    while let Some((idx, ch)) = chars.next() {
+        match quote {
+            None => {
+                if ch.is_whitespace() {
+                    end_offset = idx;
+                    break;
+                }
+                if ch == '\'' || ch == '"' {
+                    quote = Some(ch);
+                } else if ch == '\\'
+                    && chars
+                        .peek()
+                        .is_some_and(|&(_, next)| next == '\'' || next == '"')
+                {
+                    let (_, escaped) = chars.next().unwrap();
+                    token.push(escaped);
+                } else {
+                    token.push(ch);
+                }
+            }
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    token.push(ch);
+                }
+            }
+            Some('"') => {
+                if ch == '"' {
+                    quote = None;
+                } else if ch == '\\' && chars.peek().is_some_and(|&(_, next)| next == '"') {
+                    let (_, escaped) = chars.next().unwrap();
+                    token.push(escaped);
+                } else {
+                    token.push(ch);
+                }
+            }
+            Some(_) => unreachable!(),
         }
-        return Some(&trimmed[1..]);
     }
-    match trimmed.find(char::is_whitespace) {
-        Some(idx) => Some(&trimmed[..idx]),
-        None => Some(trimmed),
+
+    Some((token, &trimmed[end_offset..]))
+}
+
+fn is_js_runtime_flag_taking_value(flag: &str, is_bun: bool) -> bool {
+    matches!(
+        flag,
+        "-r" | "--require"
+            | "--import"
+            | "--loader"
+            | "--experimental-loader"
+            | "-C"
+            | "--conditions"
+            | "--env-file"
+            | "--env-file-if-exists"
+            | "--input-type"
+            | "--title"
+            | "--redirect-warnings"
+            | "--diagnostic-dir"
+            | "--openssl-config"
+            | "--tls-cipher-list"
+            | "--icu-data-dir"
+            | "--v8-pool-size"
+            | "--secure-heap"
+            | "--secure-heap-min"
+            | "--heapsnapshot-signal"
+            | "--watch-path"
+            | "--cpu-prof-dir"
+            | "--cpu-prof-name"
+            | "--cpu-prof-interval"
+            | "--heap-prof-dir"
+            | "--heap-prof-name"
+            | "--heap-prof-interval"
+            | "--experimental-policy"
+            | "--policy-integrity"
+            | "--preload"
+            | "--cwd"
+            | "--tsconfig-override"
+            | "--define"
+            | "--origin"
+            | "--port"
+            | "--main-fields"
+            | "--extension-order"
+    ) || (is_bun && matches!(flag, "-c" | "--config" | "-d" | "-l" | "-p"))
+}
+
+fn extract_js_runtime_script_arg(cmd: &str, is_bun: bool) -> Option<String> {
+    let (_, mut rest) = next_shell_token(cmd)?;
+    let mut saw_bun_run = false;
+    while let Some((tok, next_rest)) = next_shell_token(rest) {
+        rest = next_rest;
+        if tok == "--" {
+            return next_shell_token(rest).map(|(after, _)| after);
+        }
+        if tok.starts_with('-') {
+            let is_inline_eval = matches!(tok.as_str(), "-e" | "--eval" | "--print")
+                || tok.starts_with("--eval=")
+                || tok.starts_with("--print=")
+                || (!tok.starts_with("--") && tok.starts_with("-e") && tok.len() > 2)
+                || (!is_bun
+                    && (tok == "-p"
+                        || (!tok.starts_with("--") && tok.starts_with("-p") && tok.len() > 2)));
+            if is_inline_eval {
+                return None;
+            }
+            if !tok.contains('=')
+                && is_js_runtime_flag_taking_value(&tok, is_bun)
+                && let Some((val_tok, after_val)) = next_shell_token(rest)
+                && !val_tok.starts_with('-')
+            {
+                rest = after_val;
+            }
+            continue;
+        }
+        if is_bun && !saw_bun_run && tok == "run" {
+            saw_bun_run = true;
+            continue;
+        }
+        return Some(tok);
     }
+    None
+}
+
+fn matches_agent_argv0_path(agent: AgentKind, argv0: &str) -> bool {
+    let norm = argv0.replace('\\', "/").to_ascii_lowercase();
+    match agent {
+        AgentKind::ClaudeCode => norm.contains("/.local/share/claude/versions/"),
+        AgentKind::Cursor => norm.contains("/.local/share/cursor-agent/"),
+        AgentKind::Codex | AgentKind::OpenCode => false,
+    }
+}
+
+fn is_js_runtime_basename(base: &str) -> bool {
+    base == "node"
+        || base == "nodejs"
+        || base == "bun"
+        || (base.starts_with("node")
+            && !base[4..].is_empty()
+            && base[4..]
+                .bytes()
+                .all(|c| c.is_ascii_digit() || c == b'.' || c == b'-'))
 }
 
 fn normalize_exe_basename(raw: &str) -> Option<String> {
@@ -1382,6 +1574,46 @@ fn is_transient_wrapper_exe(base: &str) -> bool {
         trimmed,
         "sh" | "bash" | "zsh" | "dash" | "fish" | "ksh" | "env" | "sudo" | "timeout" | "zeroside"
     )
+}
+
+fn is_test_runner_boundary(base: &str) -> bool {
+    matches!(base, "cargo" | "cargo-nextest")
+}
+
+fn is_js_or_cursor_runtime(
+    agent: AgentKind,
+    name_base: Option<&str>,
+    cmd_base: Option<&str>,
+) -> bool {
+    let is_js = |b: Option<&str>| b.is_some_and(is_js_runtime_basename);
+    is_js(name_base)
+        || is_js(cmd_base)
+        || (agent == AgentKind::Cursor && matches!(cmd_base, Some("agent")))
+}
+
+fn matches_runtime_script_for_agent(agent: AgentKind, script: &str) -> bool {
+    let script_base = normalize_exe_basename(script);
+    let script_norm = script.replace('\\', "/").to_ascii_lowercase();
+    match agent {
+        AgentKind::ClaudeCode => {
+            matches!(script_base.as_deref(), Some("claude" | "claude-code"))
+                || script_norm.contains("/@anthropic-ai/claude-code/")
+                || script_norm.contains("/.local/share/claude/versions/")
+        }
+        AgentKind::Codex => {
+            matches!(script_base.as_deref(), Some("codex"))
+                || script_norm.contains("/@openai/codex/")
+        }
+        AgentKind::Cursor => {
+            matches!(script_base.as_deref(), Some("cursor-agent"))
+                || script_norm.contains("/cursor-agent/")
+                || script_norm.contains("/cursor-cli/")
+        }
+        AgentKind::OpenCode => {
+            matches!(script_base.as_deref(), Some("opencode"))
+                || script_norm.contains("/opencode-ai/")
+        }
+    }
 }
 
 fn matches_agent_exe(agent: AgentKind, base: &str) -> bool {
@@ -1742,6 +1974,150 @@ mod tests {
         );
         assert_eq!(
             find_agent_ancestor_pid_in_chain(AgentKind::Codex, 500, &procs),
+            None
+        );
+
+        // Node/Bun-launched agent packages and Cursor CLI `agent` symlink DO match,
+        // while unrelated Node MCP servers (`codegraph-remote`) and `cargo` test boundaries do NOT.
+        let node_codex = vec![
+            ProcessAncestorInfo {
+                pid: 602,
+                ppid: 601,
+                name: "sh".into(),
+                cmd: "/bin/sh -c zeroside hook codex session-start".into(),
+            },
+            ProcessAncestorInfo {
+                pid: 601,
+                ppid: 1,
+                name: "node".into(),
+                cmd: "/opt/homebrew/bin/node --no-warnings /Users/u/.npm/lib/node_modules/@openai/codex/bin/codex.js".into(),
+            },
+        ];
+        assert_eq!(
+            find_agent_ancestor_pid_in_chain(AgentKind::Codex, 602, &node_codex),
+            Some(601)
+        );
+        assert_eq!(
+            find_agent_ancestor_pid_in_chain(AgentKind::ClaudeCode, 602, &node_codex),
+            None
+        );
+
+        let cursor_agent_symlink = vec![
+            ProcessAncestorInfo {
+                pid: 702,
+                ppid: 701,
+                name: "sh".into(),
+                cmd: "/bin/sh -c zeroside hook cursor session-start".into(),
+            },
+            ProcessAncestorInfo {
+                pid: 701,
+                ppid: 1,
+                name: "node".into(),
+                cmd: "/Users/u/.local/bin/agent --disable-sigusr1 --use-system-ca /Users/u/.local/share/cursor-agent/versions/2026.12.10/index.js acp".into(),
+            },
+        ];
+        assert_eq!(
+            find_agent_ancestor_pid_in_chain(AgentKind::Cursor, 702, &cursor_agent_symlink),
+            Some(701)
+        );
+
+        // Node/Bun value-taking flags (-r, --require, --import, --preload, bun run) and
+        // direct resolved versioned Claude binary paths must also resolve accurately.
+        let node_preload_claude = vec![
+            ProcessAncestorInfo {
+                pid: 752,
+                ppid: 751,
+                name: "zsh".into(),
+                cmd: "zsh -c zeroside hook claude-code session-start".into(),
+            },
+            ProcessAncestorInfo {
+                pid: 751,
+                ppid: 1,
+                name: "node".into(),
+                cmd: format_sysinfo_cmd(&[
+                    OsString::from("/opt/homebrew/bin/node"),
+                    OsString::from("-r"),
+                    OsString::from("/Users/u/My Preloads/preload.js"),
+                    OsString::from("--import"),
+                    OsString::from("./otel.mjs"),
+                    OsString::from(
+                        "/Users/u/Library/Application Support/@anthropic-ai/claude-code/cli.js",
+                    ),
+                    OsString::from("-p"),
+                    OsString::from("mcp-server"),
+                ]),
+            },
+        ];
+        assert_eq!(
+            find_agent_ancestor_pid_in_chain(AgentKind::ClaudeCode, 752, &node_preload_claude),
+            Some(751)
+        );
+
+        let bun_run_codex = vec![
+            ProcessAncestorInfo {
+                pid: 762,
+                ppid: 761,
+                name: "sh".into(),
+                cmd: "sh -c zeroside hook codex session-start".into(),
+            },
+            ProcessAncestorInfo {
+                pid: 761,
+                ppid: 1,
+                name: "bun".into(),
+                cmd: "bun run --preload ./hook.ts /Users/u/.bun/install/global/node_modules/@openai/codex/bin/codex.js".into(),
+            },
+        ];
+        assert_eq!(
+            find_agent_ancestor_pid_in_chain(AgentKind::Codex, 762, &bun_run_codex),
+            Some(761)
+        );
+
+        let resolved_claude_version_bin = vec![
+            ProcessAncestorInfo {
+                pid: 772,
+                ppid: 771,
+                name: "zsh".into(),
+                cmd: "zsh -c zeroside hook claude-code session-start".into(),
+            },
+            ProcessAncestorInfo {
+                pid: 771,
+                ppid: 1,
+                name: "2.1.76".into(),
+                cmd: "/Users/u/.local/share/claude/versions/2.1.76 --input-format stream-json"
+                    .into(),
+            },
+        ];
+        assert_eq!(
+            find_agent_ancestor_pid_in_chain(
+                AgentKind::ClaudeCode,
+                772,
+                &resolved_claude_version_bin
+            ),
+            Some(771)
+        );
+
+        let cargo_boundary = vec![
+            ProcessAncestorInfo {
+                pid: 804,
+                ppid: 803,
+                name: "e2e_v03-1234".into(),
+                cmd: "target/debug/deps/e2e_v03-1234".into(),
+            },
+            ProcessAncestorInfo {
+                pid: 803,
+                ppid: 802,
+                name: "cargo".into(),
+                cmd: "cargo test --workspace".into(),
+            },
+            ProcessAncestorInfo {
+                pid: 802,
+                ppid: 1,
+                name: "claude".into(),
+                cmd: "/opt/homebrew/bin/claude".into(),
+            },
+        ];
+        assert_eq!(
+            find_agent_ancestor_pid_in_chain(AgentKind::ClaudeCode, 804, &cargo_boundary),
             None
         );
     }
@@ -2162,5 +2538,81 @@ mod tests {
         let uninstalled_cur: Value =
             serde_json::from_str(&fs::read_to_string(&real_cursor).unwrap()).unwrap();
         assert!(uninstalled_cur.get("hooks").is_none());
+    }
+
+    #[test]
+    fn ancestor_js_runtime_handles_mid_token_quotes_inline_eval_and_exe_fallback() {
+        let formatted = format_sysinfo_cmd(&[
+            OsString::from("/opt/homebrew/bin/node"),
+            OsString::from("--title=\"my app\""),
+            OsString::from("--define=FOO='bar baz'"),
+            OsString::from("-r"),
+            OsString::from("/Users/Jack Wang/preload.js"),
+            OsString::from("/Users/Jack Wang/.npm/@anthropic-ai/claude-code/cli.js"),
+        ]);
+        let chain = vec![
+            ProcessAncestorInfo {
+                pid: 300,
+                ppid: 200,
+                name: "zsh".into(),
+                cmd: "zsh -c zeroside".into(),
+            },
+            ProcessAncestorInfo {
+                pid: 200,
+                ppid: 1,
+                name: "node".into(),
+                cmd: formatted,
+            },
+        ];
+        assert_eq!(
+            find_agent_ancestor_pid_in_chain(AgentKind::ClaudeCode, 300, &chain),
+            Some(200)
+        );
+
+        // Inline `node -e` / `--eval` with trailing agent path as `process.argv` data must NOT match.
+        for eval_cmd in [
+            "node -e 'console.log(process.argv[1])' /usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js",
+            "node --eval=1 /usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js",
+            "node -p '1' /opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js",
+        ] {
+            let eval_chain = vec![ProcessAncestorInfo {
+                pid: 201,
+                ppid: 1,
+                name: "node".into(),
+                cmd: eval_cmd.into(),
+            }];
+            assert_eq!(
+                find_agent_ancestor_pid_in_chain(AgentKind::ClaudeCode, 201, &eval_chain),
+                None,
+                "inline eval `{eval_cmd}` must not match ClaudeCode"
+            );
+            assert_eq!(
+                find_agent_ancestor_pid_in_chain(AgentKind::Codex, 201, &eval_chain),
+                None,
+                "inline eval `{eval_cmd}` must not match Codex"
+            );
+        }
+
+        // Native `~/.local/share/claude/versions/<ver>` binary whose `process.title` mutated `cmd[0]`
+        // is still recognized via `exe_by_pid`.
+        let mutated_chain = vec![ProcessAncestorInfo {
+            pid: 202,
+            ppid: 1,
+            name: "2.1.357".into(),
+            cmd: "my-custom-session-title".into(),
+        }];
+        let exe_map = HashMap::from([(
+            202u32,
+            "/Users/u/.local/share/claude/versions/2.1.357".to_string(),
+        )]);
+        assert_eq!(
+            find_agent_ancestor_pid_in_chain_with_exe(
+                AgentKind::ClaudeCode,
+                202,
+                &mutated_chain,
+                &exe_map,
+            ),
+            Some(202)
+        );
     }
 }

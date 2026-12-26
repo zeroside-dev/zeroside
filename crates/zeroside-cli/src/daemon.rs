@@ -22,7 +22,7 @@ use zeroside_providers::{CleanupContext, ScanContext};
 
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 const TRASH_PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
-const START_READY_TIMEOUT: Duration = Duration::from_secs(5);
+const START_READY_TIMEOUT: Duration = Duration::from_secs(15);
 const STOP_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 const IPC_CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
 const IPC_READ_TIMEOUT: Duration = Duration::from_secs(30);

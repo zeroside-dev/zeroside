@@ -119,12 +119,7 @@ fn is_pid_alive(pid: u32) -> bool {
     if pid <= 1 {
         return false;
     }
-    Command::new("/bin/kill")
-        .args(["-0", &pid.to_string()])
-        .env("ZEROSIDE_INTERNAL", "1")
-        .output()
-        .map(|out| out.status.success())
-        .unwrap_or(false)
+    zeroside_providers::process::is_pid_alive_with_start(pid, None)
 }
 
 fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {

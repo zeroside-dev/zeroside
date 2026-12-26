@@ -72,7 +72,10 @@ impl ProcessCwdSnapshot {
 
         for (pid, proc_) in sys.processes() {
             let pid_u32 = pid.as_u32();
-            if pid_u32 <= 1 || protected.contains(&pid_u32) {
+            if pid_u32 <= 1
+                || protected.contains(&pid_u32)
+                || is_zombie_or_dead_status(proc_.status())
+            {
                 continue;
             }
             let Some(cwd) = proc_.cwd() else {
@@ -159,7 +162,63 @@ pub async fn terminate_process(
     }
 }
 
+fn is_zombie_or_dead_status(status: sysinfo::ProcessStatus) -> bool {
+    matches!(
+        status,
+        sysinfo::ProcessStatus::Zombie | sysinfo::ProcessStatus::Dead
+    )
+}
+
+fn is_pid_zombie_or_dead(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        && let Some(state) = parse_proc_stat_state(&stat)
+    {
+        return matches!(state, 'Z' | 'X' | 'x');
+    }
+
+    #[cfg(target_os = "macos")]
+    if let Ok(pid_i32) = libc::c_int::try_from(pid)
+        && pid_i32 > 0
+    {
+        // SAFETY: `info` is zero-initialized `libc::proc_bsdinfo` passed with its exact byte size.
+        unsafe {
+            let mut info = std::mem::zeroed::<libc::proc_bsdinfo>();
+            let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+            let rc = libc::proc_pidinfo(
+                pid_i32,
+                libc::PROC_PIDTBSDINFO,
+                1,
+                (&mut info as *mut libc::proc_bsdinfo).cast::<libc::c_void>(),
+                size,
+            );
+            if rc == size {
+                return info.pbi_status == libc::SZOMB;
+            }
+        }
+    }
+
+    let Ok(mut sys) = System::new() else {
+        return false;
+    };
+    let target = Pid::from_u32(pid);
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[target]),
+        true,
+        ProcessRefreshKind::nothing(),
+    );
+    sys.process(target)
+        .is_some_and(|p| is_zombie_or_dead_status(p.status()))
+}
+
 fn verify_pid_alive_and_matching(pid: u32, expected_start_time: Option<u64>) -> Result<bool> {
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        && parse_proc_stat_state(&stat).is_some_and(|s| matches!(s, 'Z' | 'X' | 'x'))
+    {
+        return Ok(false);
+    }
+
     let mut sys = System::new()?;
     let target = Pid::from_u32(pid);
     sys.refresh_processes_specifics(
@@ -170,6 +229,9 @@ fn verify_pid_alive_and_matching(pid: u32, expected_start_time: Option<u64>) -> 
     let Some(proc_) = sys.process(target) else {
         return Ok(false);
     };
+    if is_zombie_or_dead_status(proc_.status()) {
+        return Ok(false);
+    }
     if let Some(expected) = expected_start_time
         && proc_.start_time() != expected
     {
@@ -226,10 +288,13 @@ fn is_pid_alive_os(pid: u32) -> bool {
         // SAFETY: `libc::kill(..., 0)` with positive `pid_t` probes process existence without sending a signal.
         let rc = unsafe { libc::kill(pid_t, 0) };
         if rc == 0 {
-            return true;
+            return !is_pid_zombie_or_dead(pid);
         }
         let err = std::io::Error::last_os_error();
-        err.raw_os_error() == Some(libc::EPERM)
+        if err.raw_os_error() == Some(libc::EPERM) {
+            return !is_pid_zombie_or_dead(pid);
+        }
+        false
     }
     #[cfg(not(unix))]
     {
@@ -260,6 +325,14 @@ fn linux_proc_start_time(pid: u32) -> Option<u64> {
         return None;
     }
     Some(btime.saturating_add(ticks / (clk_tck as u64)))
+}
+
+/// Parses field 3 (`state` character, e.g. `'R'`, `'S'`, `'Z'`) from `/proc/<pid>/stat`,
+/// safely handling process `comm` names that contain spaces or parentheses.
+pub fn parse_proc_stat_state(stat_contents: &str) -> Option<char> {
+    let close_paren = stat_contents.rfind(')')?;
+    let after = stat_contents.get(close_paren + 1..)?.trim_start();
+    after.chars().next()
 }
 
 /// Parses field 22 (`starttime` in clock ticks since boot) from `/proc/<pid>/stat`,
@@ -346,7 +419,10 @@ impl ResourceProvider for ProcessProvider {
 
         for (pid, proc_) in sys.processes() {
             let pid_u32 = pid.as_u32();
-            if pid_u32 <= 1 || protected_pids.contains(&pid_u32) {
+            if pid_u32 <= 1
+                || protected_pids.contains(&pid_u32)
+                || is_zombie_or_dead_status(proc_.status())
+            {
                 continue;
             }
 
@@ -952,6 +1028,9 @@ fn is_pid_in_live_coding_agent_tree(pid: u32, expected_start_time: Option<u64>) 
     let Some(target_proc) = sys.process(Pid::from_u32(pid)) else {
         return false;
     };
+    if is_zombie_or_dead_status(target_proc.status()) {
+        return false;
+    }
     if let Some(expected) = expected_start_time
         && target_proc.start_time() != expected
     {
@@ -962,7 +1041,7 @@ fn is_pid_in_live_coding_agent_tree(pid: u32, expected_start_time: Option<u64>) 
     let mut live_agent_roots = HashSet::new();
     for (p, proc_) in sys.processes() {
         let p_u32 = p.as_u32();
-        if p_u32 <= 1 || p_u32 == self_pid {
+        if p_u32 <= 1 || p_u32 == self_pid || is_zombie_or_dead_status(proc_.status()) {
             continue;
         }
         if proc_.environ().iter().any(|e| {
@@ -1013,6 +1092,7 @@ impl LiveAgentProcessIndex {
                 continue;
             }
             if let Some(proc_) = sys.process(Pid::from_u32(root_pid))
+                && !is_zombie_or_dead_status(proc_.status())
                 && expected_start.is_none_or(|st| proc_.start_time() == st)
             {
                 live_agent_roots.insert(root_pid);
@@ -1025,7 +1105,11 @@ impl LiveAgentProcessIndex {
             // (`mcp`, `scan`, `clean`) runs as a child of a live coding agent (`claude`, etc.),
             // that parent agent MUST still be added to `live_agent_roots` so its working
             // directory and sibling child processes (e.g. `codegraph-remote`) are protected.
-            if pid_u32 <= 1 || pid_u32 == self_pid || live_agent_roots.contains(&pid_u32) {
+            if pid_u32 <= 1
+                || pid_u32 == self_pid
+                || live_agent_roots.contains(&pid_u32)
+                || is_zombie_or_dead_status(proc_.status())
+            {
                 continue;
             }
 
@@ -1212,7 +1296,7 @@ pub fn find_live_coding_agents_under_dir(dir: &Path) -> Vec<LinkedProcess> {
     let mut live_agent_roots = HashSet::new();
     for (pid, proc_) in sys.processes() {
         let pid_u32 = pid.as_u32();
-        if pid_u32 <= 1 || pid_u32 == self_pid {
+        if pid_u32 <= 1 || pid_u32 == self_pid || is_zombie_or_dead_status(proc_.status()) {
             continue;
         }
         if proc_.environ().iter().any(|e| {
@@ -2890,5 +2974,51 @@ fn main() {
                 PathBuf::from("/tmp/monorepo/.agents/worktrees/dsh-b"),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn terminate_process_and_liveness_checks_treat_unreaped_zombie_as_dead() {
+        assert_eq!(
+            parse_proc_stat_state("1234 (helper (test) proc) Z 1000 1234 1234 0 -1"),
+            Some('Z')
+        );
+        assert_eq!(
+            parse_proc_stat_state("1234 (sleep) S 1000 1234 1234 0 -1"),
+            Some('S')
+        );
+
+        #[cfg(unix)]
+        {
+            let mut child = std::process::Command::new("sleep")
+                .arg("30")
+                .env(INTERNAL_ENV_KEY, "1")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn sleep child");
+            let pid = child.id();
+            let start_time = get_pid_start_time(pid);
+            assert!(is_pid_alive_with_start(pid, start_time));
+
+            // Terminate WITHOUT calling `child.wait()` first so `child` enters zombie (`Z`) state
+            // while still un-reaped by this parent test process.
+            let t0 = std::time::Instant::now();
+            let terminated = terminate_process(pid, start_time, 3_000)
+                .await
+                .expect("terminate_process must succeed even while child is an unreaped zombie");
+            assert!(terminated);
+            assert!(
+                t0.elapsed() < Duration::from_millis(2_000),
+                "terminate_process must not stall for grace_ms on an unreaped zombie (took {:?})",
+                t0.elapsed()
+            );
+            assert!(
+                !is_pid_alive_with_start(pid, start_time),
+                "unreaped zombie child must not be reported alive"
+            );
+
+            let _ = child.wait();
+        }
     }
 }

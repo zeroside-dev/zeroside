@@ -275,15 +275,17 @@ impl ResourceProvider for DockerProvider {
             return Ok(Vec::new());
         };
 
+        let active_worktrees = crate::worktree::collect_active_worktree_roots(ctx);
         let stale_worktrees: Vec<PathBuf> = ctx
             .stale_worktrees
             .iter()
-            .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+            .map(|p| crate::worktree::canonicalize_lossy(p))
+            .filter(|wt| !crate::worktree::is_worktree_in_active_use(wt, &active_worktrees))
             .collect();
         let protected_worktrees: Vec<PathBuf> = ctx
             .protected_worktrees
             .iter()
-            .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+            .map(|p| crate::worktree::canonicalize_lossy(p))
             .collect();
 
         let mut discovered = Vec::new();
@@ -327,9 +329,15 @@ impl ResourceProvider for DockerProvider {
                 let labels = c.labels.clone().unwrap_or_default();
                 let disk_bytes = c.size_rw.unwrap_or(0).max(0) as u64;
                 let compose_wd = labels.get(COMPOSE_WORKDIR_LABEL).cloned();
+                let in_active_wt = compose_wd.as_deref().is_some_and(|wd| {
+                    crate::worktree::is_path_in_active_worktree(
+                        std::path::Path::new(wd),
+                        &active_worktrees,
+                    )
+                });
                 let in_protected_wt = compose_wd.as_deref().is_some_and(|wd| {
-                    let wd_path = PathBuf::from(wd);
-                    let canonical_wd = wd_path.canonicalize().unwrap_or(wd_path);
+                    let canonical_wd =
+                        crate::worktree::canonicalize_lossy(std::path::Path::new(wd));
                     protected_worktrees
                         .iter()
                         .any(|wt| canonical_wd.starts_with(wt))
@@ -345,7 +353,7 @@ impl ResourceProvider for DockerProvider {
                             display_name: format!("{name} ({image})"),
                             trigger_cmd: c.command.clone(),
                             confidence: Confidence::Exact,
-                            risk_level: if in_protected_wt {
+                            risk_level: if in_protected_wt || in_active_wt {
                                 RiskLevel::High
                             } else {
                                 RiskLevel::Medium
@@ -370,8 +378,11 @@ impl ResourceProvider for DockerProvider {
 
                 // Rule B: Compose container whose working_dir was deleted or belongs to a stale/protected worktree.
                 if let Some(ref wd) = compose_wd {
+                    if in_active_wt {
+                        continue;
+                    }
                     let wd_path = PathBuf::from(wd);
-                    let canonical_wd = wd_path.canonicalize().unwrap_or_else(|_| wd_path.clone());
+                    let canonical_wd = crate::worktree::canonicalize_lossy(&wd_path);
                     let in_stale_wt = stale_worktrees
                         .iter()
                         .any(|wt| canonical_wd.starts_with(wt));

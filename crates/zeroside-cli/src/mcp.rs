@@ -561,6 +561,7 @@ async fn call_zeroside_clean(
             session_id: session_id.as_deref(),
             resource_id: resource_id.as_deref(),
             repo_filter: repo_path.as_deref(),
+            force: false,
         },
     )?;
 

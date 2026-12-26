@@ -155,14 +155,24 @@ impl Ledger {
                 prefix_dir, status, created_at, last_seen_at, ended_at
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
             ON CONFLICT(id) DO UPDATE SET
-                agent_type    = COALESCE(excluded.agent_type, gc_roots.agent_type),
-                root_pid      = COALESCE(excluded.root_pid, gc_roots.root_pid),
-                repo_root     = COALESCE(excluded.repo_root, gc_roots.repo_root),
-                worktree_path = COALESCE(excluded.worktree_path, gc_roots.worktree_path),
-                prefix_dir    = COALESCE(excluded.prefix_dir, gc_roots.prefix_dir),
-                status        = excluded.status,
-                last_seen_at  = excluded.last_seen_at,
-                ended_at      = COALESCE(excluded.ended_at, gc_roots.ended_at)
+                agent_type          = COALESCE(excluded.agent_type, gc_roots.agent_type),
+                root_pid            = excluded.root_pid,
+                root_pid_start_time = CASE
+                    WHEN gc_roots.status = 'active'
+                         AND excluded.root_pid IS NOT NULL
+                         AND excluded.root_pid = gc_roots.root_pid
+                        THEN gc_roots.root_pid_start_time
+                    ELSE NULL
+                END,
+                repo_root           = COALESCE(excluded.repo_root, gc_roots.repo_root),
+                worktree_path       = COALESCE(excluded.worktree_path, gc_roots.worktree_path),
+                prefix_dir          = excluded.prefix_dir,
+                status              = excluded.status,
+                last_seen_at        = excluded.last_seen_at,
+                ended_at            = CASE
+                    WHEN excluded.status = 'active' THEN excluded.ended_at
+                    ELSE COALESCE(excluded.ended_at, gc_roots.ended_at)
+                END
             "#,
             params![
                 root.id,
@@ -196,7 +206,12 @@ impl Ledger {
         let changed = self.conn.execute(
             r#"
             UPDATE gc_roots
-            SET status = ?2, last_seen_at = ?3, ended_at = COALESCE(?4, ended_at)
+            SET status = ?2,
+                last_seen_at = ?3,
+                ended_at = CASE
+                    WHEN ?2 = 'active' THEN NULL
+                    ELSE COALESCE(?4, ended_at)
+                END
             WHERE id = ?1
             "#,
             params![root_id, status.as_str(), now, ended_at],
@@ -222,7 +237,15 @@ impl Ledger {
     pub fn touch_root(&self, root_id: &str) -> Result<bool> {
         let now = now_unix_secs();
         let changed = self.conn.execute(
-            "UPDATE gc_roots SET last_seen_at = ?2 WHERE id = ?1",
+            r#"
+            UPDATE gc_roots
+            SET last_seen_at = ?2,
+                ended_at = CASE
+                    WHEN status = 'active' THEN NULL
+                    ELSE ended_at
+                END
+            WHERE id = ?1
+            "#,
             params![root_id, now],
         )?;
         Ok(changed > 0)
@@ -356,12 +379,13 @@ impl Ledger {
     }
 
     /// Returns promoted/ignored `target_key`/`display_name` values and any `prefix_dir` paths
-    /// of roots owning promoted/ignored items.
+    /// of roots or resource recipes owning promoted/ignored items.
     pub fn list_promoted_targets(&self) -> Result<(HashSet<String>, HashSet<PathBuf>)> {
         let mut targets = HashSet::new();
+        let mut prefixes = HashSet::new();
         let mut stmt = self.conn.prepare(
             r#"
-            SELECT target_key, display_name
+            SELECT target_key, display_name, rollback_recipe
             FROM resources r
             WHERE r.state IN ('promoted', 'ignored')
                OR EXISTS (
@@ -378,15 +402,32 @@ impl Ledger {
             .query_map([], |row| {
                 let key: String = row.get(0)?;
                 let name: String = row.get(1)?;
-                Ok((key, name))
+                let recipe_raw: String = row.get(2)?;
+                Ok((key, name, recipe_raw))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        for (key, name) in rows {
+        for (key, name, recipe_raw) in rows {
             targets.insert(key);
             targets.insert(name);
+            if let Ok(recipe) = serde_json::from_str::<serde_json::Value>(&recipe_raw) {
+                if let Some(pfx) = recipe
+                    .get("prefix_dir")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    prefixes.insert(PathBuf::from(pfx));
+                }
+                if recipe.get("entity").and_then(|v| v.as_str()) == Some("session_prefix")
+                    && let Some(pfx) = recipe
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                {
+                    prefixes.insert(PathBuf::from(pfx));
+                }
+            }
         }
 
-        let mut prefixes = HashSet::new();
         let mut prefix_stmt = self.conn.prepare(
             r#"
             SELECT DISTINCT g.prefix_dir
@@ -441,6 +482,94 @@ impl Ledger {
         for row in rows {
             out.push(row?);
         }
+        Ok(out)
+    }
+
+    /// Returns `(root_pid, root_pid_start_time)` for all active session roots with a non-null PID.
+    pub fn list_active_root_pids(&self) -> Result<Vec<(u32, Option<u64>)>> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT root_pid, root_pid_start_time
+            FROM gc_roots
+            WHERE kind = 'session' AND status = 'active' AND root_pid IS NOT NULL
+            "#,
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                let pid_raw: i64 = row.get(0)?;
+                let st_raw: Option<i64> = row.get(1)?;
+                Ok((pid_raw, st_raw))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for (pid_raw, st_raw) in rows {
+            if let Ok(pid) = u32::try_from(pid_raw)
+                && pid > 1
+            {
+                let st = st_raw.and_then(|v| u64::try_from(v).ok());
+                out.push((pid, st));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns worktree paths referenced by active `gc_roots` (`worktree_path`) or by
+    /// `worktree` resources reachable from an active `gc_roots` entry via `ownership_edges`.
+    pub fn list_active_owned_worktrees(&self) -> Result<Vec<PathBuf>> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+
+        let mut root_stmt = self.conn.prepare(
+            r#"
+            SELECT worktree_path
+            FROM gc_roots
+            WHERE status = 'active' AND worktree_path IS NOT NULL
+            "#,
+        )?;
+        let root_rows = root_stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for raw in root_rows {
+            if !raw.is_empty() && seen.insert(raw.clone()) {
+                out.push(PathBuf::from(raw));
+            }
+        }
+
+        let mut edge_stmt = self.conn.prepare(
+            r#"
+            SELECT DISTINCT r.target_key, r.rollback_recipe
+            FROM resources r
+            INNER JOIN ownership_edges e ON e.resource_id = r.id
+            INNER JOIN gc_roots g ON g.id = e.root_id
+            WHERE g.status = 'active'
+              AND r.kind = 'worktree'
+              AND r.state != 'cleaned'
+            "#,
+        )?;
+        let edge_rows = edge_stmt
+            .query_map([], |row| {
+                let target_key: String = row.get(0)?;
+                let recipe_raw: String = row.get(1)?;
+                Ok((target_key, recipe_raw))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        for (target_key, recipe_raw) in edge_rows {
+            let extracted = serde_json::from_str::<serde_json::Value>(&recipe_raw)
+                .ok()
+                .and_then(|v| {
+                    v.get("worktree_path")
+                        .and_then(|p| p.as_str())
+                        .map(str::to_string)
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or(target_key);
+            if !extracted.is_empty() && seen.insert(extracted.clone()) {
+                out.push(PathBuf::from(extracted));
+            }
+        }
+
         Ok(out)
     }
 
@@ -1940,5 +2069,335 @@ mod tests {
         let counts = ledger.count_resources_by_state().unwrap();
         assert_eq!(counts.active_unreachable, 40);
         assert!(ledger.check_integrity().unwrap().ok);
+    }
+
+    #[test]
+    fn reactivating_ended_root_clears_ended_at_and_refreshes_pid_and_worktrees() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let now = now_unix_secs();
+
+        ledger
+            .upsert_root(&GcRoot {
+                id: "sess-resume".into(),
+                kind: RootKind::Session,
+                agent_type: Some("claude-code".into()),
+                root_pid: Some(11111),
+                repo_root: Some(PathBuf::from("/tmp/repo/.agents/worktrees/wt-1")),
+                worktree_path: None,
+                prefix_dir: None,
+                status: RootStatus::Active,
+                created_at: now - 100,
+                last_seen_at: now - 100,
+                ended_at: None,
+            })
+            .unwrap();
+        ledger.set_root_pid_start_time("sess-resume", 5000).unwrap();
+        assert_eq!(
+            ledger.list_active_root_pids().unwrap(),
+            vec![(11111, Some(5000))]
+        );
+
+        ledger
+            .mark_root_status("sess-resume", RootStatus::Ended)
+            .unwrap();
+        assert!(
+            ledger
+                .get_root("sess-resume")
+                .unwrap()
+                .unwrap()
+                .ended_at
+                .is_some()
+        );
+        assert!(ledger.list_active_root_pids().unwrap().is_empty());
+
+        // Resume with a new PID and resolved common repo_root + worktree_path:
+        // ended_at must reset to None and stale root_pid_start_time from old PID must clear.
+        ledger
+            .upsert_root(&GcRoot {
+                id: "sess-resume".into(),
+                kind: RootKind::Session,
+                agent_type: Some("claude-code".into()),
+                root_pid: Some(22222),
+                repo_root: Some(PathBuf::from("/tmp/repo")),
+                worktree_path: Some(PathBuf::from("/tmp/repo/.agents/worktrees/wt-1")),
+                prefix_dir: None,
+                status: RootStatus::Active,
+                created_at: now - 100,
+                last_seen_at: now,
+                ended_at: None,
+            })
+            .unwrap();
+
+        let resumed = ledger.get_root("sess-resume").unwrap().unwrap();
+        assert_eq!(resumed.status, RootStatus::Active);
+        assert_eq!(resumed.ended_at, None);
+        assert_eq!(resumed.root_pid, Some(22222));
+        assert_eq!(resumed.repo_root, Some(PathBuf::from("/tmp/repo")));
+        assert_eq!(
+            resumed.worktree_path,
+            Some(PathBuf::from("/tmp/repo/.agents/worktrees/wt-1"))
+        );
+        assert_eq!(ledger.get_root_pid_start_time("sess-resume").unwrap(), None);
+
+        // Link an active hook-diff worktree resource as well and verify list_active_owned_worktrees.
+        let wt_res_id = ledger
+            .upsert_resource(&ResourceRecord {
+                id: new_id(),
+                provider: "worktree".into(),
+                kind: ResourceKind::Worktree,
+                target_key: "/tmp/repo/.agents/worktrees/wt-diff".into(),
+                display_name: "wt-diff [agent/diff]".into(),
+                trigger_cmd: None,
+                confidence: Confidence::High,
+                risk_level: RiskLevel::Medium,
+                state: ResourceState::Active,
+                memory_bytes: 0,
+                disk_bytes: 0,
+                rollback_recipe: serde_json::json!({
+                    "repo_root": "/tmp/repo",
+                    "worktree_path": "/tmp/repo/.agents/worktrees/wt-diff",
+                }),
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        ledger
+            .add_edge(&OwnershipEdge {
+                root_id: "sess-resume".into(),
+                resource_id: wt_res_id,
+                attribution: Attribution::HookDiff,
+                created_at: now,
+            })
+            .unwrap();
+
+        let active_wts = ledger.list_active_owned_worktrees().unwrap();
+        assert!(active_wts.contains(&PathBuf::from("/tmp/repo/.agents/worktrees/wt-1")));
+        assert!(active_wts.contains(&PathBuf::from("/tmp/repo/.agents/worktrees/wt-diff")));
+
+        // Ended session resumed without a detected PID must not inherit dead PID 22222.
+        ledger
+            .mark_root_status("sess-resume", RootStatus::Ended)
+            .unwrap();
+        ledger
+            .upsert_root(&GcRoot {
+                id: "sess-resume".into(),
+                kind: RootKind::Session,
+                agent_type: Some("claude-code".into()),
+                root_pid: None,
+                repo_root: None,
+                worktree_path: None,
+                prefix_dir: None,
+                status: RootStatus::Active,
+                created_at: now - 100,
+                last_seen_at: now + 1,
+                ended_at: None,
+            })
+            .unwrap();
+        let hook_only = ledger.get_root("sess-resume").unwrap().unwrap();
+        assert_eq!(hook_only.status, RootStatus::Active);
+        assert_eq!(hook_only.ended_at, None);
+        assert_eq!(hook_only.root_pid, None);
+
+        // Legacy active row carrying a stale non-null `ended_at` must heal on `touch_root`.
+        ledger
+            .upsert_root(&GcRoot {
+                id: "sess-legacy-ended-at".into(),
+                kind: RootKind::Session,
+                agent_type: Some("claude-code".into()),
+                root_pid: Some(33333),
+                repo_root: Some(PathBuf::from("/tmp/repo")),
+                worktree_path: None,
+                prefix_dir: None,
+                status: RootStatus::Active,
+                created_at: now - 100,
+                last_seen_at: now - 50,
+                ended_at: Some(now - 60),
+            })
+            .unwrap();
+        assert_eq!(
+            ledger
+                .get_root("sess-legacy-ended-at")
+                .unwrap()
+                .unwrap()
+                .ended_at,
+            Some(now - 60)
+        );
+        assert!(ledger.touch_root("sess-legacy-ended-at").unwrap());
+        assert_eq!(
+            ledger
+                .get_root("sess-legacy-ended-at")
+                .unwrap()
+                .unwrap()
+                .ended_at,
+            None
+        );
+    }
+
+    #[test]
+    fn upsert_root_clears_dead_active_pid_and_stale_prefix_dir_on_non_prefix_resume() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let now = now_unix_secs();
+
+        // 1. Existing active root whose old PID died inside `session_grace_secs` (still `status = 'active'`):
+        // when a new hook invocation filters out the dead PID and passes `root_pid = None`,
+        // `upsert_root` must clear both `root_pid` and `root_pid_start_time` so `reconcile_dead_roots`
+        // does not mark the active session `Crashed` after 60s.
+        ledger
+            .upsert_root(&GcRoot {
+                id: "sess-grace-race".into(),
+                kind: RootKind::Session,
+                agent_type: Some("claude-code".into()),
+                root_pid: Some(44444),
+                repo_root: Some(PathBuf::from("/tmp/repo")),
+                worktree_path: Some(PathBuf::from("/tmp/repo/.agents/worktrees/wt-1")),
+                prefix_dir: Some(PathBuf::from(
+                    "/tmp/zeroside/sessions/sess-grace-race/prefix",
+                )),
+                status: RootStatus::Active,
+                created_at: now - 120,
+                last_seen_at: now - 10,
+                ended_at: None,
+            })
+            .unwrap();
+        ledger
+            .set_root_pid_start_time("sess-grace-race", 7777)
+            .unwrap();
+
+        // Same live PID on an active root preserves `root_pid_start_time`.
+        ledger
+            .upsert_root(&GcRoot {
+                id: "sess-grace-race".into(),
+                kind: RootKind::Session,
+                agent_type: Some("claude-code".into()),
+                root_pid: Some(44444),
+                repo_root: Some(PathBuf::from("/tmp/repo")),
+                worktree_path: Some(PathBuf::from("/tmp/repo/.agents/worktrees/wt-1")),
+                prefix_dir: Some(PathBuf::from(
+                    "/tmp/zeroside/sessions/sess-grace-race/prefix",
+                )),
+                status: RootStatus::Active,
+                created_at: now - 120,
+                last_seen_at: now - 5,
+                ended_at: None,
+            })
+            .unwrap();
+        assert_eq!(
+            ledger.get_root_pid_start_time("sess-grace-race").unwrap(),
+            Some(7777)
+        );
+
+        // Now old PID 44444 died and a wrapped/unmatched resumption passes `root_pid = None`
+        // (and `prefix_dir = None` without wrap/CLAUDE_ENV_FILE), backdated 90s (> 60s grace, < 1800s TTL):
+        ledger
+            .upsert_root(&GcRoot {
+                id: "sess-grace-race".into(),
+                kind: RootKind::Session,
+                agent_type: Some("claude-code".into()),
+                root_pid: None,
+                repo_root: Some(PathBuf::from("/tmp/repo")),
+                worktree_path: Some(PathBuf::from("/tmp/repo/.agents/worktrees/wt-1")),
+                prefix_dir: None,
+                status: RootStatus::Active,
+                created_at: now - 120,
+                last_seen_at: now - 90,
+                ended_at: None,
+            })
+            .unwrap();
+
+        let refreshed = ledger.get_root("sess-grace-race").unwrap().unwrap();
+        assert_eq!(refreshed.status, RootStatus::Active);
+        assert_eq!(refreshed.root_pid, None);
+        assert_eq!(refreshed.prefix_dir, None);
+        assert_eq!(
+            ledger.get_root_pid_start_time("sess-grace-race").unwrap(),
+            None
+        );
+
+        let crashed = ledger
+            .reconcile_dead_roots_with_pid_check(|_pid, _st| false, 60, Some(1800))
+            .unwrap();
+        assert_eq!(
+            crashed, 0,
+            "session migrated to PID-less TTL mode must not crash at 90s (< 1800s TTL)"
+        );
+        assert_eq!(
+            ledger.get_root("sess-grace-race").unwrap().unwrap().status,
+            RootStatus::Active
+        );
+
+        // 2. Ended session that had a `prefix_dir` (and a promoted package inside that prefix)
+        // resumed without wrap / CLAUDE_ENV_FILE clears `gc_roots.prefix_dir` while
+        // `list_promoted_targets` still protects the promoted package's `prefix_dir` via recipe.
+        let old_prefix = PathBuf::from("/tmp/zeroside/sessions/sess-old-pfx/prefix");
+        ledger
+            .upsert_root(&GcRoot {
+                id: "sess-old-pfx".into(),
+                kind: RootKind::Session,
+                agent_type: Some("claude-code".into()),
+                root_pid: Some(55555),
+                repo_root: Some(PathBuf::from("/tmp/repo")),
+                worktree_path: None,
+                prefix_dir: Some(old_prefix.clone()),
+                status: RootStatus::Ended,
+                created_at: now - 300,
+                last_seen_at: now - 200,
+                ended_at: Some(now - 200),
+            })
+            .unwrap();
+        let pkg_id = ledger
+            .upsert_resource(&ResourceRecord {
+                id: new_id(),
+                provider: "npm-global".into(),
+                kind: ResourceKind::GlobalPackage,
+                target_key: format!("npm-global:mycli@{}", old_prefix.display()),
+                display_name: "mycli".into(),
+                trigger_cmd: Some("npm i -g mycli".into()),
+                confidence: Confidence::Exact,
+                risk_level: RiskLevel::Low,
+                state: ResourceState::Active,
+                memory_bytes: 0,
+                disk_bytes: 128,
+                rollback_recipe: serde_json::json!({
+                    "target": "mycli",
+                    "prefix_dir": old_prefix,
+                }),
+                created_at: now - 250,
+                updated_at: now - 250,
+            })
+            .unwrap();
+        ledger
+            .add_edge(&OwnershipEdge {
+                root_id: "sess-old-pfx".into(),
+                resource_id: pkg_id.clone(),
+                attribution: Attribution::Prefix,
+                created_at: now - 250,
+            })
+            .unwrap();
+        ledger.promote_resource(&pkg_id).unwrap();
+
+        // Resume `sess-old-pfx` without prefix injection (`prefix_dir: None`):
+        ledger
+            .upsert_root(&GcRoot {
+                id: "sess-old-pfx".into(),
+                kind: RootKind::Session,
+                agent_type: Some("claude-code".into()),
+                root_pid: Some(66666),
+                repo_root: Some(PathBuf::from("/tmp/repo")),
+                worktree_path: None,
+                prefix_dir: None,
+                status: RootStatus::Active,
+                created_at: now - 300,
+                last_seen_at: now,
+                ended_at: None,
+            })
+            .unwrap();
+
+        let resumed_no_pfx = ledger.get_root("sess-old-pfx").unwrap().unwrap();
+        assert_eq!(resumed_no_pfx.prefix_dir, None);
+        let (_, protected_prefixes) = ledger.list_promoted_targets().unwrap();
+        assert!(
+            protected_prefixes.contains(&old_prefix),
+            "promoted package recipe must continue protecting old prefix dir"
+        );
     }
 }

@@ -48,6 +48,7 @@ impl WorktreeProvider {
         let mut seen_worktrees: HashSet<PathBuf> = HashSet::new();
         let mut seen_branches: HashSet<(PathBuf, String)> = HashSet::new();
         let mut repo_candidates: Vec<(PathBuf, String, ParsedWorktree)> = Vec::new();
+        let active_worktrees = collect_active_worktree_roots(ctx);
         let proc_snap = std::sync::Arc::new(if full {
             ProcessCwdSnapshot::capture().ok()
         } else {
@@ -56,13 +57,15 @@ impl WorktreeProvider {
 
         // 1. Always inspect the explicit/current repository root if inside a git repo.
         if let Some(start_dir) = ctx.repo_root.as_ref()
-            && let Some(repo_root) = git_toplevel(start_dir)
+            && let Some(top) = git_toplevel(start_dir)
         {
+            let repo_root = git_common_repo_root(&top).unwrap_or(top);
             let canonical_repo = repo_root.canonicalize().unwrap_or(repo_root);
             if seen_repos.insert(canonical_repo.clone()) {
                 collect_repo_worktree_candidates(
                     &canonical_repo,
                     full,
+                    &active_worktrees,
                     &mut seen_worktrees,
                     &mut seen_branches,
                     &mut discovered,
@@ -80,6 +83,7 @@ impl WorktreeProvider {
                     let _ = collect_repo_worktree_candidates(
                         &canonical_repo,
                         full,
+                        &active_worktrees,
                         &mut seen_worktrees,
                         &mut seen_branches,
                         &mut discovered,
@@ -90,11 +94,12 @@ impl WorktreeProvider {
 
             // 3. Global agent worktree graveyards (~/.codex/worktrees, ~/.claude/worktrees, etc.).
             for (agent_label, root_dir) in global_agent_worktree_roots() {
-                let _ = self.scan_agent_graveyard_with_options(
+                let _ = self.scan_agent_graveyard_filtered(
                     agent_label,
                     &root_dir,
                     proc_snap.as_ref().as_ref(),
                     full,
+                    &active_worktrees,
                     &mut seen_worktrees,
                     &mut discovered,
                     inspect_worktree_safety_with_base,
@@ -564,6 +569,28 @@ impl ResourceProvider for WorktreeProvider {
                     executed_at: now_unix_secs(),
                 });
             }
+
+            let live_agents = crate::process::find_live_coding_agents_under_dir(&wt_path);
+            if !live_agents.is_empty() {
+                let summary = live_agents
+                    .iter()
+                    .map(|p| format!("{} (pid {})", p.name, p.pid))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Ok(CleanupReceipt {
+                    id: receipt_id,
+                    resource_id: res.id.clone(),
+                    action: CleanupAction::WorktreeRemove,
+                    trash_path: None,
+                    undo_recipe: None,
+                    status: ReceiptStatus::Failed,
+                    error_message: Some(format!(
+                        "active coding agent running inside {}: {summary}; pass --force to override",
+                        wt_path.display()
+                    )),
+                    executed_at: now_unix_secs(),
+                });
+            }
         }
 
         // Terminate any live processes currently anchored inside the worktree.
@@ -658,6 +685,7 @@ impl ResourceProvider for WorktreeProvider {
 fn collect_repo_worktree_candidates(
     repo_root: &Path,
     include_branches: bool,
+    active_worktrees: &[PathBuf],
     seen_worktrees: &mut HashSet<PathBuf>,
     seen_branches: &mut HashSet<(PathBuf, String)>,
     discovered: &mut Vec<DiscoveredResource>,
@@ -708,6 +736,9 @@ fn collect_repo_worktree_candidates(
         }
         let canonical_wt = wt.path.canonicalize().unwrap_or_else(|_| wt.path.clone());
         if !seen_worktrees.insert(canonical_wt.clone()) {
+            continue;
+        }
+        if is_worktree_in_active_use(&canonical_wt, active_worktrees) {
             continue;
         }
 
@@ -1135,6 +1166,7 @@ impl WorktreeProvider {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn scan_agent_graveyard_with_options<F>(
         &self,
@@ -1142,6 +1174,33 @@ impl WorktreeProvider {
         root_dir: &Path,
         proc_snap: Option<&ProcessCwdSnapshot>,
         compute_disk_size: bool,
+        seen_worktrees: &mut HashSet<PathBuf>,
+        discovered: &mut Vec<DiscoveredResource>,
+        safety_probe: F,
+    ) -> Result<()>
+    where
+        F: Fn(&Path, Option<&str>) -> Result<WorktreeGitSafety>,
+    {
+        self.scan_agent_graveyard_filtered(
+            agent_label,
+            root_dir,
+            proc_snap,
+            compute_disk_size,
+            &[],
+            seen_worktrees,
+            discovered,
+            safety_probe,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_agent_graveyard_filtered<F>(
+        &self,
+        agent_label: &str,
+        root_dir: &Path,
+        proc_snap: Option<&ProcessCwdSnapshot>,
+        compute_disk_size: bool,
+        active_worktrees: &[PathBuf],
         seen_worktrees: &mut HashSet<PathBuf>,
         discovered: &mut Vec<DiscoveredResource>,
         safety_probe: F,
@@ -1170,6 +1229,9 @@ impl WorktreeProvider {
             // Case A: Empty leftover directory shell (or only marker files like `.codex-worktree-name`).
             if is_empty_agent_shell(&canonical) {
                 seen_worktrees.insert(canonical.clone());
+                if is_worktree_in_active_use(&canonical, active_worktrees) {
+                    continue;
+                }
                 let name = canonical
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())
@@ -1224,6 +1286,9 @@ impl WorktreeProvider {
 
             for checkout in checkouts {
                 if !seen_worktrees.insert(checkout.clone()) {
+                    continue;
+                }
+                if is_worktree_in_active_use(&checkout, active_worktrees) {
                     continue;
                 }
                 let branch = git_current_branch(&checkout);
@@ -1338,6 +1403,9 @@ impl WorktreeProvider {
 
             for orphan_dir in non_git_orphans {
                 if !seen_worktrees.insert(orphan_dir.clone()) {
+                    continue;
+                }
+                if is_worktree_in_active_use(&orphan_dir, active_worktrees) {
                     continue;
                 }
                 let linked = proc_snap
@@ -1617,7 +1685,7 @@ fn git_current_branch(dir: &Path) -> Option<String> {
 
 /// If `checkout` is a linked git worktree (its `.git` is a file pointing to `<repo>/.git/worktrees/<name>`),
 /// returns `<repo>` so `git worktree remove` can be run cleanly. Returns `None` for standalone clones.
-fn git_common_repo_root(checkout: &Path) -> Option<PathBuf> {
+pub fn git_common_repo_root(checkout: &Path) -> Option<PathBuf> {
     if !checkout.join(".git").is_file() {
         return None;
     }
@@ -1730,7 +1798,7 @@ fn is_ancestor(repo_root: &Path, candidate: &str, target: &str) -> bool {
     .unwrap_or(false)
 }
 
-fn is_agent_branch_or_path(path: &Path, branch: Option<&str>) -> bool {
+pub fn is_agent_branch_or_path(path: &Path, branch: Option<&str>) -> bool {
     const PREFIXES: &[&str] = &[
         "agent/",
         "codex/",
@@ -1765,6 +1833,210 @@ fn is_agent_branch_or_path(path: &Path, branch: Option<&str>) -> bool {
     AGENT_WORKTREE_DIRS
         .iter()
         .any(|seg| path_norm.starts_with(seg) || path_norm.contains(&format!("/{seg}")))
+}
+
+/// Canonicalizes `path`, or when `path` (or a leaf subdirectory) no longer exists on disk,
+/// canonicalizes its nearest existing ancestor and re-appends the missing relative tail.
+///
+/// This preserves symlink resolution (such as macOS `/var` -> `/private/var` and `/tmp` -> `/private/tmp`)
+/// even if a temporary child directory inside an active worktree was deleted.
+pub fn canonicalize_lossy(path: &Path) -> PathBuf {
+    if let Ok(canon) = path.canonicalize() {
+        return canon;
+    }
+    let mut missing_tail = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        missing_tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if let Ok(canon_parent) = parent.canonicalize() {
+            let mut full = canon_parent;
+            for part in missing_tail.into_iter().rev() {
+                full.push(part);
+            }
+            return full;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
+/// Extracts `<prefix>/<agent_dot_dir>/worktrees/<worktree_name>` when `path` sits at or inside
+/// a standard nested agent worktree directory (`.agents/worktrees/<name>`, `.claude/worktrees/<name>`, etc.).
+fn extract_agent_worktree_dir_root(path: &Path) -> Option<PathBuf> {
+    const AGENT_DOT_DIRS: &[&str] = &[
+        ".claude",
+        ".codex",
+        ".t3",
+        ".cursor",
+        ".opencode",
+        ".agents",
+    ];
+    let comps: Vec<std::path::Component<'_>> = path.components().collect();
+    for idx in 0..comps.len() {
+        let std::path::Component::Normal(seg) = comps[idx] else {
+            continue;
+        };
+        let seg_str = seg.to_string_lossy();
+        if !AGENT_DOT_DIRS
+            .iter()
+            .any(|d| seg_str.eq_ignore_ascii_case(d))
+        {
+            continue;
+        }
+        let Some(std::path::Component::Normal(wt_dir_kw)) = comps.get(idx + 1) else {
+            continue;
+        };
+        if !wt_dir_kw
+            .to_string_lossy()
+            .eq_ignore_ascii_case("worktrees")
+        {
+            continue;
+        }
+        let Some(std::path::Component::Normal(_wt_name)) = comps.get(idx + 2) else {
+            continue;
+        };
+        let mut root = PathBuf::new();
+        for comp in &comps[..=idx + 2] {
+            root.push(comp.as_os_str());
+        }
+        return Some(root);
+    }
+    None
+}
+
+fn has_primary_git_repo_ancestor(path: &Path) -> bool {
+    let mut cursor = Some(path);
+    while let Some(dir) = cursor {
+        if let Ok(meta) = std::fs::symlink_metadata(dir.join(".git")) {
+            return meta.is_dir();
+        }
+        cursor = dir.parent();
+    }
+    false
+}
+
+/// Resolves `path` (which may be a worktree root or a nested subdirectory inside one)
+/// to its enclosing linked/agent worktree checkout root, returning `None` when `path`
+/// sits directly inside a primary (non-worktree) git repository.
+pub fn find_enclosing_agent_worktree_root(path: &Path) -> Option<PathBuf> {
+    let canonical = canonicalize_lossy(path);
+    let global_roots: Vec<PathBuf> = global_agent_worktree_roots()
+        .into_iter()
+        .map(|(_, p)| canonicalize_lossy(&p))
+        .collect();
+
+    let mut cursor: Option<&Path> = Some(canonical.as_path());
+    while let Some(dir) = cursor {
+        let dot_git = dir.join(".git");
+        if let Ok(meta) = std::fs::symlink_metadata(&dot_git) {
+            if meta.is_file() {
+                return Some(dir.to_path_buf());
+            }
+            if meta.is_dir() {
+                if let Some(nested_wt) = extract_agent_worktree_dir_root(&canonical)
+                    && nested_wt.starts_with(dir)
+                    && nested_wt != dir
+                {
+                    return Some(nested_wt);
+                }
+                if is_agent_branch_or_path(dir, None)
+                    || global_roots
+                        .iter()
+                        .any(|gr| dir.starts_with(gr) && dir != gr)
+                {
+                    return Some(dir.to_path_buf());
+                }
+                return None;
+            }
+        }
+        cursor = dir.parent();
+    }
+
+    for gr in &global_roots {
+        if let Ok(rel) = canonical.strip_prefix(gr)
+            && let Some(first) = rel.components().next()
+        {
+            return Some(gr.join(first.as_os_str()));
+        }
+    }
+    if let Some(wt_root) = extract_agent_worktree_dir_root(&canonical) {
+        return Some(wt_root);
+    }
+
+    None
+}
+
+/// Collects canonical active worktree roots from `ctx.active_worktrees` plus live coding agent CWDs.
+pub fn collect_active_worktree_roots(ctx: &ScanContext) -> Vec<PathBuf> {
+    let live_cwds = crate::process::capture_live_agent_cwds(ctx);
+    collect_active_worktree_roots_from_slices(&ctx.active_worktrees, &live_cwds)
+}
+
+/// Collects canonical active worktree roots given explicit active worktree paths and live agent CWDs.
+pub fn collect_active_worktree_roots_from_slices(
+    explicit_worktrees: &[PathBuf],
+    live_agent_cwds: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let canonical_home = canonicalize_lossy(&zeroside_core::effective_home_dir());
+
+    for wt in explicit_worktrees {
+        let canon = canonicalize_lossy(wt);
+        let resolved = find_enclosing_agent_worktree_root(&canon).or_else(|| {
+            if canon.parent().is_some()
+                && canon != canonical_home
+                && !has_primary_git_repo_ancestor(&canon)
+            {
+                Some(canon)
+            } else {
+                None
+            }
+        });
+        if let Some(root) = resolved
+            && seen.insert(root.clone())
+        {
+            out.push(root);
+        }
+    }
+
+    for cwd in live_agent_cwds {
+        if let Some(root) = find_enclosing_agent_worktree_root(cwd)
+            && seen.insert(root.clone())
+        {
+            out.push(root);
+        }
+    }
+
+    out
+}
+
+/// Returns `true` if `candidate_wt` matches or encloses any active worktree root.
+pub fn is_worktree_in_active_use(candidate_wt: &Path, active_worktree_roots: &[PathBuf]) -> bool {
+    if active_worktree_roots.is_empty() {
+        return false;
+    }
+    let canon_wt = canonicalize_lossy(candidate_wt);
+    active_worktree_roots.iter().any(|active_wt| {
+        active_wt == &canon_wt
+            || active_wt.starts_with(&canon_wt)
+            || (canon_wt.starts_with(active_wt) && !active_wt.join(".git").is_dir())
+    })
+}
+
+/// Returns `true` if `path` (such as a process CWD or Compose working dir) sits inside
+/// any active worktree root.
+pub fn is_path_in_active_worktree(path: &Path, active_worktree_roots: &[PathBuf]) -> bool {
+    if active_worktree_roots.is_empty() {
+        return false;
+    }
+    let canon = canonicalize_lossy(path);
+    active_worktree_roots
+        .iter()
+        .any(|active_wt| canon.starts_with(active_wt))
 }
 
 fn format_wt_display(path: &Path, branch: Option<&str>) -> String {
@@ -2722,5 +2994,140 @@ locked on external drive
             .unwrap();
         assert_eq!(forced_live.status, ReceiptStatus::Success);
         assert!(!broken_wt.exists());
+    }
+
+    #[tokio::test]
+    async fn skips_active_nested_worktree_while_detecting_sibling_stale_worktree_and_ignoring_main_repo()
+     {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("awesome-lychee-plugins");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+
+        run_git(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "initial"]);
+
+        // Create two nested Lychee-style `.agents/worktrees/dsh-*` worktrees inside `repo`.
+        let wt_active = repo.join(".agents/worktrees/dsh-active-1");
+        let wt_stale = repo.join(".agents/worktrees/dsh-stale-2");
+        std::fs::create_dir_all(repo.join(".agents/worktrees")).unwrap();
+
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "agent/dsh-active-1",
+                wt_active.to_str().unwrap(),
+            ],
+        );
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "agent/dsh-stale-2",
+                wt_stale.to_str().unwrap(),
+            ],
+        );
+        std::fs::create_dir_all(wt_active.join("nested/pkg")).unwrap();
+
+        let canon_repo = repo.canonicalize().unwrap();
+        let canon_active = wt_active.canonicalize().unwrap();
+        let canon_stale = wt_stale.canonicalize().unwrap();
+
+        // Main repository root (and subdirectories inside it) must return `None` so an active
+        // agent in the primary repo never shields nested `.agents/worktrees/*` stale checkouts.
+        assert_eq!(find_enclosing_agent_worktree_root(&repo), None);
+        assert_eq!(find_enclosing_agent_worktree_root(&repo.join("src")), None);
+
+        // Linked worktree (and subdirectories inside it) must resolve to the linked worktree root.
+        assert_eq!(
+            find_enclosing_agent_worktree_root(&wt_active),
+            Some(canon_active.clone())
+        );
+        assert_eq!(
+            find_enclosing_agent_worktree_root(&wt_active.join("nested/pkg")),
+            Some(canon_active.clone())
+        );
+        assert_eq!(git_common_repo_root(&wt_active), Some(canon_repo.clone()));
+
+        // Scanning from `repo_root = Some(wt_active)` (even when passed a linked worktree path!)
+        // with `active_worktrees = vec![wt_active]` must skip `wt_active` (and keep its branch
+        // protected) while still surfacing sibling `wt_stale`.
+        let provider = WorktreeProvider::new();
+        let findings = provider
+            .scan_orphans(&ScanContext {
+                repo_root: Some(wt_active.clone()),
+                explicit_repo: true,
+                active_worktrees: vec![wt_active.clone()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        assert!(
+            !findings
+                .iter()
+                .any(|f| Path::new(&f.target_key) == canon_active.as_path()),
+            "active worktree must never be emitted as an orphan worktree: {findings:?}"
+        );
+        assert!(
+            !findings.iter().any(
+                |f| f.kind == ResourceKind::GitBranch && f.display_name == "agent/dsh-active-1"
+            ),
+            "checked-out branch of active worktree must never be flagged as orphaned: {findings:?}"
+        );
+
+        let stale_item = findings
+            .iter()
+            .find(|f| Path::new(&f.target_key) == canon_stale.as_path())
+            .expect("sibling stale worktree must still be detected");
+        assert_eq!(stale_item.kind, ResourceKind::Worktree);
+        assert_eq!(
+            stale_item
+                .rollback_recipe
+                .get("repo_root")
+                .and_then(|v| v.as_str()),
+            Some(canon_repo.to_str().unwrap())
+        );
+
+        // Primary repo subdirectories in `explicit_worktrees` must NOT become active worktree roots.
+        let roots_from_repo_subdir =
+            collect_active_worktree_roots_from_slices(&[repo.join("src")], &[]);
+        assert!(
+            roots_from_repo_subdir.is_empty(),
+            "primary repo subdirectory must not shield worktrees: {roots_from_repo_subdir:?}"
+        );
+
+        // Nested `.agents/worktrees/<wt>/sub` without a `.git` file yet still resolves to `<wt>`.
+        let uninitialized_wt = repo.join(".agents/worktrees/dsh-creating-3");
+        std::fs::create_dir_all(uninitialized_wt.join("deep/sub")).unwrap();
+        let canon_uninit = uninitialized_wt.canonicalize().unwrap();
+        assert_eq!(
+            find_enclosing_agent_worktree_root(&uninitialized_wt.join("deep/sub")),
+            Some(canon_uninit)
+        );
+
+        // Symlinked path pointing to a deleted subdirectory inside `wt_active` must still match
+        // `is_path_in_active_worktree` via `canonicalize_lossy` ancestor resolution.
+        #[cfg(unix)]
+        {
+            let link_workspace = tmp.path().join("symlink-ws");
+            std::os::unix::fs::symlink(&repo, &link_workspace).unwrap();
+            let deleted_subdir_via_symlink = link_workspace
+                .join(".agents/worktrees/dsh-active-1")
+                .join("ephemeral-build-dir");
+            assert!(!deleted_subdir_via_symlink.exists());
+            let active_roots =
+                collect_active_worktree_roots_from_slices(std::slice::from_ref(&wt_active), &[]);
+            assert!(
+                is_path_in_active_worktree(&deleted_subdir_via_symlink, &active_roots),
+                "deleted child directory reached via symlink must still match active worktree"
+            );
+        }
     }
 }

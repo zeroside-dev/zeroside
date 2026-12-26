@@ -22,7 +22,7 @@ use zeroside_providers::{CleanupContext, ScanContext};
 
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 const TRASH_PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
-const START_READY_TIMEOUT: Duration = Duration::from_secs(5);
+const START_READY_TIMEOUT: Duration = Duration::from_secs(15);
 const STOP_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 const IPC_CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
 const IPC_READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1041,14 +1041,12 @@ async fn perform_reconcile_cycle(
     // 1. Sync watched PIDs from active session roots.
     let active_roots = ledger.list_roots(Some(RootStatus::Active))?;
     let mut desired_pids = HashSet::new();
-    let mut active_session_ids = Vec::new();
     let mut immediate_exit_detected = false;
 
     for root in &active_roots {
         if root.kind != RootKind::Session {
             continue;
         }
-        active_session_ids.push(root.id.clone());
         if let Some(pid) = root.root_pid {
             desired_pids.insert(pid);
             if matches!(
@@ -1071,6 +1069,7 @@ async fn perform_reconcile_cycle(
     // 3. Run scoped scan when sessions transition to Crashed, on PID exit, Docker event, or sweep.
     let mut discovered_resources = 0usize;
     if reconciled_roots > 0 || force_sweep || immediate_exit_detected {
+        let active_state = crate::shared::collect_active_scan_state(ledger)?;
         let (mut promoted_targets, promoted_prefix_dirs) = ledger.list_promoted_targets()?;
         for pinned in &cfg.pinned_targets {
             promoted_targets.insert(pinned.clone());
@@ -1087,12 +1086,15 @@ async fn perform_reconcile_cycle(
             {
                 continue;
             }
-            if let Some(ref repo_root) = root.repo_root
-                && repo_root.is_dir()
-            {
-                let canon = crate::shared::canonicalize_lossy(repo_root);
+            for candidate in [&root.repo_root, &root.worktree_path] {
+                let Some(dir) = candidate.as_ref().filter(|p| p.is_dir()) else {
+                    continue;
+                };
+                let effective_repo = zeroside_providers::worktree::git_common_repo_root(dir)
+                    .unwrap_or_else(|| dir.clone());
+                let canon = crate::shared::canonicalize_lossy(&effective_repo);
                 if seen_repos.insert(canon) {
-                    distinct_repo_roots.push(repo_root.clone());
+                    distinct_repo_roots.push(effective_repo);
                 }
             }
         }
@@ -1102,14 +1104,15 @@ async fn perform_reconcile_cycle(
         let mut seen_stale: HashSet<PathBuf> = HashSet::new();
         let mut seen_protected: HashSet<PathBuf> = HashSet::new();
 
-        if !distinct_repo_roots.is_empty()
-            && let Some(wt_provider) = registry.get("worktree")
-        {
+        if !distinct_repo_roots.is_empty() && registry.get("worktree").is_some() {
+            let wt_provider = zeroside_providers::WorktreeProvider::new();
             for repo_root in distinct_repo_roots {
                 let wt_ctx = ScanContext {
                     repo_root: Some(repo_root),
                     explicit_repo: true,
-                    active_session_ids: active_session_ids.clone(),
+                    active_session_ids: active_state.active_session_ids.clone(),
+                    active_root_pids: active_state.active_root_pids.clone(),
+                    active_worktrees: active_state.active_worktrees.clone(),
                     include_global_roots: false,
                     workspace_dirs: Vec::new(),
                     stale_worktrees: Vec::new(),
@@ -1121,7 +1124,7 @@ async fn perform_reconcile_cycle(
                     promoted_targets: promoted_targets.clone(),
                     promoted_prefix_dirs: promoted_prefix_dirs.clone(),
                 };
-                match wt_provider.scan_orphans(&wt_ctx).await {
+                match wt_provider.scan_worktree_context(&wt_ctx).await {
                     Ok(items) => {
                         for item in items {
                             if item.kind == ResourceKind::Worktree {
@@ -1146,7 +1149,9 @@ async fn perform_reconcile_cycle(
         let scan_ctx = ScanContext {
             repo_root: None,
             explicit_repo: false,
-            active_session_ids,
+            active_session_ids: active_state.active_session_ids,
+            active_root_pids: active_state.active_root_pids,
+            active_worktrees: active_state.active_worktrees,
             include_global_roots: false,
             workspace_dirs: Vec::new(),
             stale_worktrees,
@@ -1175,11 +1180,15 @@ async fn perform_reconcile_cycle(
     // 4. Policy-safe GC (AutoClean | SoftTrash ONLY, always CleanupMode::SoftTrash).
     let pinned_set = crate::shared::collect_pinned_set(ledger, cfg)?;
     let mut candidates: Vec<ResourceRecord> = ledger.find_unreachable_resources()?;
-    candidates.retain(|rec| {
-        !crate::shared::is_pinned_record(rec, &pinned_set)
-            && !matches!(rec.state, ResourceState::Promoted | ResourceState::Ignored)
-            && !crate::shared::is_stale_missing_resource(rec)
-    });
+    if !candidates.is_empty() {
+        let active_guard = crate::shared::capture_active_runtime_guard(ledger)?;
+        candidates.retain(|rec| {
+            !crate::shared::is_pinned_record(rec, &pinned_set)
+                && !matches!(rec.state, ResourceState::Promoted | ResourceState::Ignored)
+                && !crate::shared::is_active_protected_record(rec, &active_guard)
+                && !crate::shared::is_stale_missing_resource(rec)
+        });
+    }
 
     let mut cleaned_resources = 0usize;
     let mut skipped_resources = 0usize;

@@ -119,12 +119,7 @@ fn is_pid_alive(pid: u32) -> bool {
     if pid <= 1 {
         return false;
     }
-    Command::new("/bin/kill")
-        .args(["-0", &pid.to_string()])
-        .env("ZEROSIDE_INTERNAL", "1")
-        .output()
-        .map(|out| out.status.success())
-        .unwrap_or(false)
+    zeroside_providers::process::is_pid_alive_with_start(pid, None)
 }
 
 fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
@@ -1981,4 +1976,1361 @@ esac
             .unwrap()
             .contains("keep-pipx")
     );
+}
+
+fn daemon_reconcile_now(socket_path: &Path) -> Value {
+    use std::os::unix::net::UnixStream;
+
+    let mut stream = UnixStream::connect(socket_path).expect("connect daemon Unix socket");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .expect("set_read_timeout");
+    stream
+        .write_all(b"{\"id\":\"e2e\",\"method\":\"reconcile_now\"}\n")
+        .expect("send reconcile_now request");
+    stream.flush().expect("flush reconcile_now");
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .expect("read reconcile_now response");
+    assert!(n > 0, "daemon closed IPC socket without replying");
+    let resp: Value = serde_json::from_str(&line).expect("parse reconcile_now JSON");
+    assert_eq!(
+        resp["ok"],
+        json!(true),
+        "reconcile_now returned error: {resp}"
+    );
+    resp["result"].clone()
+}
+
+fn compile_mock_agent_and_helper(out_dir: &Path) -> (PathBuf, PathBuf) {
+    let helper_src = out_dir.join("helper.rs");
+    let helper_bin = out_dir.join("codegraph-remote");
+    fs::write(
+        &helper_src,
+        r#"
+use std::{env, fs, thread, time::Duration};
+fn main() {
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--pid-file" {
+            if let Some(p) = args.next() {
+                fs::write(p, std::process::id().to_string()).expect("write helper pid");
+            }
+        }
+    }
+    thread::sleep(Duration::from_secs(120));
+}
+"#,
+    )
+    .expect("write helper.rs");
+
+    let agent_src = out_dir.join("claude.rs");
+    let agent_bin = out_dir.join("claude");
+    fs::write(
+        &agent_src,
+        r#"
+use std::{env, process::{Command, Stdio}, thread, time::Duration};
+fn main() {
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--spawn-mcp" {
+            let mcp_bin = args.next().expect("mcp_bin");
+            let pid_file = args.next().expect("pid_file");
+            let _child = Command::new(mcp_bin)
+                .args(["serve", "--mcp", "--pid-file", &pid_file])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn mcp child");
+        }
+    }
+    thread::sleep(Duration::from_secs(120));
+}
+"#,
+    )
+    .expect("write claude.rs");
+
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    for (src, bin) in [(&helper_src, &helper_bin), (&agent_src, &agent_bin)] {
+        let out = Command::new(&rustc)
+            .args([
+                "--edition",
+                "2021",
+                src.to_str().unwrap(),
+                "-o",
+                bin.to_str().unwrap(),
+            ])
+            .output()
+            .expect("invoke rustc");
+        assert!(
+            out.status.success(),
+            "rustc failed compiling {}: {}",
+            src.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    (agent_bin, helper_bin)
+}
+
+#[test]
+fn lychee_clean_worktree_active_claude_mcp_child_stop_turn_and_post_exit_gc() {
+    let tmp = short_temp_dir("zly");
+    let fake_home = tmp.path().join("h");
+    let state_dir = tmp.path().join("s");
+    let bin_dir = tmp.path().join("b");
+    let repo = tmp.path().join("lychee-repo");
+    for d in [&fake_home, &state_dir, &bin_dir, &repo] {
+        fs::create_dir_all(d).expect("create test dir");
+    }
+
+    fs::write(
+        state_dir.join("config.toml"),
+        "session_grace_secs = 0\nsession_ttl_secs = 3600\ntrash_ttl_days = 7\n",
+    )
+    .expect("write config.toml");
+
+    let (claude_bin, helper_bin) = compile_mock_agent_and_helper(&bin_dir);
+
+    // Build primary repo + 3 nested Lychee-style `.agents/worktrees/dsh-*` clean worktrees:
+    // 1) `wt_active`: active Claude Code (`stream-json`) session + child `codegraph-remote` MCP server
+    // 2) `wt_legacy`: active legacy `gc_roots` row (`repo_root = wt_legacy, worktree_path = None`)
+    // 3) `wt_stale`: genuinely abandoned worktree with an orphan process that MUST still be cleaned
+    run_git(&repo, &["init", "-b", "main"]);
+    fs::write(repo.join("README.md"), "# lychee test\n").expect("write README");
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "initial"]);
+
+    fs::create_dir_all(repo.join(".agents/worktrees")).expect("mkdir .agents/worktrees");
+    let wt_active = repo.join(".agents/worktrees/dsh-c352f523-823b");
+    let wt_legacy = repo.join(".agents/worktrees/dsh-legacy-1111");
+    let wt_stale = repo.join(".agents/worktrees/dsh-stale-0000");
+
+    for (wt, branch) in [
+        (&wt_active, "dsh-c352f523-823b"),
+        (&wt_legacy, "dsh-legacy-1111"),
+        (&wt_stale, "dsh-stale-0000"),
+    ] {
+        run_git(
+            &repo,
+            &["worktree", "add", "-b", branch, wt.to_str().unwrap()],
+        );
+    }
+
+    // Seed an earlier ended session root on `repo` so `daemon` already scans `repo`'s worktrees
+    // even BEFORE `wt_active`'s `SessionStart` hook runs (reproducing the startup race / unhooked agent case!).
+    {
+        let now = now_unix_secs();
+        let ledger = Ledger::open(&state_dir.join("ledger.db")).expect("open ledger");
+        ledger
+            .upsert_root(&GcRoot {
+                id: "sess-old-ended".into(),
+                kind: RootKind::Session,
+                agent_type: Some("claude-code".into()),
+                root_pid: None,
+                repo_root: Some(repo.clone()),
+                worktree_path: None,
+                prefix_dir: None,
+                status: RootStatus::Ended,
+                created_at: now - 300,
+                last_seen_at: now - 200,
+                ended_at: Some(now - 200),
+            })
+            .expect("seed old ended session");
+    }
+
+    struct RawPidGuard(u32);
+    impl Drop for RawPidGuard {
+        fn drop(&mut self) {
+            if self.0 > 1 {
+                let _ = Command::new("/bin/kill")
+                    .args(["-9", &self.0.to_string()])
+                    .output();
+            }
+        }
+    }
+
+    // Spawn orphan helper inside `wt_stale`.
+    let stale_pid_file = tmp.path().join("stale.pid");
+    let mut stale_orphan = ChildGuard::new(
+        Command::new(&helper_bin)
+            .args(["--pid-file", stale_pid_file.to_str().unwrap()])
+            .current_dir(&wt_stale)
+            .env_remove("ZEROSIDE_SESSION_ID")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn stale orphan"),
+    );
+    let stale_pid = stale_orphan.id();
+    assert!(wait_until(Duration::from_secs(3), || stale_pid_file.exists()));
+
+    // Spawn live `claude` inside `wt_active`, which in turn spawns `codegraph-remote serve --mcp`
+    // (neither carries `ZEROSIDE_SESSION_ID`, matching real Lychee / Claude Code).
+    let sid_owned = format!("e2e-lychee-{}", zeroside_core::new_id());
+    let sid = sid_owned.as_str();
+    let resume_arg = format!("--resume={sid}");
+    let mcp_pid_file = tmp.path().join("mcp.pid");
+    let mut claude_proc = ChildGuard::new(
+        Command::new(&claude_bin)
+            .args([
+                "--output-format",
+                "stream-json",
+                "--input-format",
+                "stream-json",
+                &resume_arg,
+                "--spawn-mcp",
+                helper_bin.to_str().unwrap(),
+                mcp_pid_file.to_str().unwrap(),
+            ])
+            .current_dir(&wt_active)
+            .env_remove("ZEROSIDE_SESSION_ID")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn mock claude"),
+    );
+    let claude_pid = claude_proc.id();
+    assert!(
+        wait_until(Duration::from_secs(3), || mcp_pid_file.exists()),
+        "mock claude should spawn mcp child"
+    );
+    let mcp_pid: u32 = fs::read_to_string(&mcp_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let _mcp_guard = RawPidGuard(mcp_pid);
+
+    // Also spawn an unrelated helper inside `wt_active` (e.g. `git status` spawned by Lychee).
+    let git_status_pid_file = tmp.path().join("git-status.pid");
+    let mut active_side_proc = ChildGuard::new(
+        Command::new(&helper_bin)
+            .args(["--pid-file", git_status_pid_file.to_str().unwrap()])
+            .current_dir(&wt_active)
+            .env_remove("ZEROSIDE_SESSION_ID")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn side process in wt_active"),
+    );
+    let active_side_pid = active_side_proc.id();
+    assert!(wait_until(Duration::from_secs(3), || git_status_pid_file.exists()));
+
+    let state_str = state_dir.to_string_lossy().into_owned();
+    let envs: Vec<(&str, &OsStr)> = vec![("HOME", fake_home.as_os_str())];
+
+    let mut daemon_guard = DaemonGuard::new(state_dir.clone(), fake_home.clone(), repo.clone());
+    assert_success(
+        &run_cli(
+            &[
+                "--state-dir",
+                &state_str,
+                "daemon",
+                "start",
+                "--no-docker-events",
+                "--poll-interval-ms",
+                "200",
+            ],
+            &repo,
+            &envs,
+            None,
+        ),
+        "daemon start",
+    );
+    let sock_path = state_dir.join("run").join("zerosided.sock");
+
+    // Phase 1 (Pre-SessionStart / Unhooked Agent Race):
+    // Trigger daemon sweep BEFORE `session-start` hook runs!
+    // `stale_pid` in `wt_stale` must be killed, while `claude_pid`, `mcp_pid`, and `active_side_pid`
+    // in `wt_active` MUST survive!
+    let _ = daemon_reconcile_now(&sock_path);
+    assert!(
+        wait_until(Duration::from_secs(4), || {
+            if let Some(ref mut c) = stale_orphan.0 {
+                let _ = c.try_wait();
+            }
+            !is_pid_alive(stale_pid)
+        }),
+        "daemon must clean orphan process in abandoned sibling worktree"
+    );
+    assert!(
+        is_pid_alive(claude_pid),
+        "claude must NEVER be killed before SessionStart"
+    );
+    assert!(
+        is_pid_alive(mcp_pid),
+        "claude MCP child must NEVER be killed while claude is alive"
+    );
+    assert!(
+        is_pid_alive(active_side_pid),
+        "process inside active agent worktree must NEVER be killed while claude is alive"
+    );
+
+    // Phase 2 (`SessionStart` hook in linked worktree + legacy `gc_roots` row check):
+    let env_file = tmp.path().join("claude.env");
+    let start_envs: Vec<(&str, &OsStr)> = vec![
+        ("HOME", fake_home.as_os_str()),
+        ("CLAUDE_ENV_FILE", env_file.as_os_str()),
+    ];
+    let start_payload = json!({
+        "session_id": sid,
+        "cwd": wt_active,
+        "agent_pid": claude_pid,
+    })
+    .to_string();
+    assert_success(
+        &run_cli(
+            &[
+                "--state-dir",
+                &state_str,
+                "hook",
+                "claude-code",
+                "session-start",
+            ],
+            &wt_active,
+            &start_envs,
+            Some(&start_payload),
+        ),
+        "hook session-start",
+    );
+
+    let session_tmp = state_dir.join("sessions").join(sid).join("tmp");
+    let session_prefix = state_dir.join("sessions").join(sid).join("prefix");
+    assert!(session_tmp.is_dir() && session_prefix.is_dir());
+
+    let canon_repo = repo.canonicalize().unwrap();
+    let canon_wt_active = wt_active.canonicalize().unwrap();
+    {
+        let ledger = Ledger::open(&state_dir.join("ledger.db")).unwrap();
+        let root = ledger
+            .get_root(sid)
+            .unwrap()
+            .expect("session root persisted");
+        assert_eq!(root.status, RootStatus::Active);
+        assert_eq!(root.root_pid, Some(claude_pid));
+        assert_eq!(root.repo_root, Some(canon_repo.clone()));
+        assert_eq!(root.worktree_path, Some(canon_wt_active.clone()));
+
+        // Also seed a legacy active root (`repo_root = wt_legacy, worktree_path = None`).
+        let now = now_unix_secs();
+        ledger
+            .upsert_root(&GcRoot {
+                id: "legacy-active-sess".into(),
+                kind: RootKind::Session,
+                agent_type: Some("claude-code".into()),
+                root_pid: None,
+                repo_root: Some(wt_legacy.clone()),
+                worktree_path: None,
+                prefix_dir: None,
+                status: RootStatus::Active,
+                created_at: now,
+                last_seen_at: now,
+                ended_at: None,
+            })
+            .unwrap();
+    }
+
+    let legacy_pid_file = tmp.path().join("legacy.pid");
+    let legacy_proc = ChildGuard::new(
+        Command::new(&helper_bin)
+            .args(["--pid-file", legacy_pid_file.to_str().unwrap()])
+            .current_dir(&wt_legacy)
+            .env_remove("ZEROSIDE_SESSION_ID")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn legacy worktree proc"),
+    );
+    let legacy_pid = legacy_proc.id();
+    assert!(wait_until(Duration::from_secs(3), || legacy_pid_file.exists()));
+
+    let _ = daemon_reconcile_now(&sock_path);
+    assert!(is_pid_alive(claude_pid));
+    assert!(is_pid_alive(mcp_pid));
+    assert!(is_pid_alive(active_side_pid));
+    assert!(
+        is_pid_alive(legacy_pid),
+        "legacy active session with worktree stored in repo_root must also protect processes"
+    );
+    assert!(session_tmp.is_dir() && session_prefix.is_dir());
+
+    // `zeroside scan --repo <repo> --json` must NOT list `wt_active` or `wt_legacy`,
+    // while still listing `wt_stale`.
+    let repo_str = repo.to_string_lossy().into_owned();
+    let scan_raw = assert_success(
+        &run_cli(
+            &[
+                "--state-dir",
+                &state_str,
+                "--json",
+                "scan",
+                "--repo",
+                &repo_str,
+            ],
+            &repo,
+            &envs,
+            None,
+        ),
+        "scan --repo",
+    );
+    let scanned: Vec<Value> = serde_json::from_str(&scan_raw).unwrap();
+    let canon_wt_legacy = wt_legacy.canonicalize().unwrap();
+    let canon_wt_stale = wt_stale.canonicalize().unwrap();
+    assert!(
+        !scanned
+            .iter()
+            .any(|r| r["target_key"] == canon_wt_active.to_string_lossy().as_ref()),
+        "active worktree must not appear in scan candidates: {scanned:?}"
+    );
+    assert!(
+        !scanned
+            .iter()
+            .any(|r| r["target_key"] == canon_wt_legacy.to_string_lossy().as_ref()),
+        "legacy active worktree must not appear in scan candidates: {scanned:?}"
+    );
+    assert!(
+        scanned
+            .iter()
+            .any(|r| r["target_key"] == canon_wt_stale.to_string_lossy().as_ref()),
+        "abandoned stale worktree must still appear in scan candidates: {scanned:?}"
+    );
+
+    // Phase 3 (`Stop` hook fires at end of Turn 1 while persistent `claude` stays open for Turn 2):
+    assert_success(
+        &run_cli(
+            &["--state-dir", &state_str, "hook", "claude-code", "stop"],
+            &wt_active,
+            &envs,
+            Some(&start_payload),
+        ),
+        "hook stop after turn 1",
+    );
+    let _ = daemon_reconcile_now(&sock_path);
+    {
+        let ledger = Ledger::open(&state_dir.join("ledger.db")).unwrap();
+        let root_after_stop = ledger.get_root(sid).unwrap().unwrap();
+        assert_eq!(
+            root_after_stop.status,
+            RootStatus::Active,
+            "`Stop` hook must keep persistent stream-json session Active between turns"
+        );
+    }
+    assert!(
+        is_pid_alive(claude_pid) && is_pid_alive(mcp_pid) && is_pid_alive(active_side_pid),
+        "processes must remain alive across multi-turn Stop hook and daemon sweeps"
+    );
+    assert!(
+        session_tmp.is_dir() && session_prefix.is_dir(),
+        "session tmp and prefix must not be trashed on per-turn Stop while session is open"
+    );
+
+    // Phase 4 (Session actually exits -> `claude` terminates + `SessionEnd` fires, leaking `mcp_pid`):
+    active_side_proc.kill_and_wait();
+    claude_proc.kill_and_wait();
+    assert_success(
+        &run_cli(
+            &[
+                "--state-dir",
+                &state_str,
+                "hook",
+                "claude-code",
+                "session-end",
+            ],
+            &wt_active,
+            &envs,
+            Some(&start_payload),
+        ),
+        "hook session-end",
+    );
+
+    let _ = daemon_reconcile_now(&sock_path);
+    assert!(
+        wait_until(Duration::from_secs(4), || !is_pid_alive(mcp_pid)),
+        "after claude exits and session ends, daemon must clean up leaked MCP server in stale worktree"
+    );
+    assert!(
+        wait_until(Duration::from_secs(4), || !session_tmp.exists()
+            && !session_prefix.exists()),
+        "ended session tmp and prefix should be soft-trashed after session-end"
+    );
+    assert!(
+        wt_active.is_dir(),
+        "daemon must never auto-delete the worktree checkout directory itself (PromptReview)"
+    );
+
+    drop(legacy_proc);
+    assert_success(
+        &run_cli(
+            &["--state-dir", &state_str, "daemon", "stop"],
+            &repo,
+            &envs,
+            None,
+        ),
+        "daemon stop",
+    );
+    daemon_guard.mark_stopped();
+}
+
+#[test]
+fn resume_race_parent_agent_scan_and_hook_worktree_healing_e2e() {
+    let tmp = short_temp_dir("zrh");
+    let fake_home = tmp.path().join("h");
+    let state_dir = tmp.path().join("s");
+    let bin_dir = tmp.path().join("b");
+    let repo = tmp.path().join("repo");
+    for d in [&fake_home, &state_dir, &bin_dir, &repo] {
+        fs::create_dir_all(d).expect("create test dir");
+    }
+
+    fs::write(
+        state_dir.join("config.toml"),
+        "session_grace_secs = 0\nsession_ttl_secs = 3600\ntrash_ttl_days = 7\n",
+    )
+    .expect("write config.toml");
+
+    run_git(&repo, &["init", "-b", "main"]);
+    fs::write(repo.join("README.md"), "# resume race test\n").unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "initial"]);
+
+    fs::create_dir_all(repo.join(".agents/worktrees")).unwrap();
+    let wt_resume = repo.join(".agents/worktrees/dsh-resume-1");
+    let wt_enter = repo.join(".agents/worktrees/dsh-enter-2");
+    for (wt, branch) in [(&wt_resume, "dsh-resume-1"), (&wt_enter, "dsh-enter-2")] {
+        run_git(
+            &repo,
+            &["worktree", "add", "-b", branch, wt.to_str().unwrap()],
+        );
+    }
+
+    // Compile a mock `claude` that spawns a sibling `codegraph-remote` MCP child AND can also
+    // invoke `zeroside scan` as its own child process (reproducing `zeroside mcp` / Bash tool scan).
+    let helper_src = bin_dir.join("helper.rs");
+    let helper_bin = bin_dir.join("codegraph-remote");
+    fs::write(
+        &helper_src,
+        r#"
+use std::{env, fs, thread, time::Duration};
+fn main() {
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--pid-file" {
+            if let Some(p) = args.next() {
+                fs::write(p, std::process::id().to_string()).unwrap();
+            }
+        }
+    }
+    thread::sleep(Duration::from_secs(120));
+}
+"#,
+    )
+    .unwrap();
+
+    let claude_src = bin_dir.join("claude.rs");
+    let claude_bin = bin_dir.join("claude");
+    fs::write(
+        &claude_src,
+        r#"
+use std::{env, fs, process::{Command, Stdio}, thread, time::Duration};
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--spawn-mcp") {
+        let mcp_bin = &args[pos + 1];
+        let pid_file = &args[pos + 2];
+        let _child = Command::new(mcp_bin)
+            .args(["serve", "--mcp", "--pid-file", pid_file])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn mcp");
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--run-child-scan") {
+        let zeroside_bin = &args[pos + 1];
+        let state_dir = &args[pos + 2];
+        let repo_dir = &args[pos + 3];
+        let out_file = &args[pos + 4];
+        thread::sleep(Duration::from_millis(250));
+        let out = Command::new(zeroside_bin)
+            .args(["--state-dir", state_dir, "--json", "scan", "--no-save", "--repo", repo_dir])
+            .output()
+            .expect("invoke zeroside scan from inside claude");
+        assert!(out.status.success(), "child scan failed: {}", String::from_utf8_lossy(&out.stderr));
+        fs::write(out_file, &out.stdout).expect("write child scan output");
+    }
+    thread::sleep(Duration::from_secs(120));
+}
+"#,
+    )
+    .unwrap();
+
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    for (src, bin) in [(&helper_src, &helper_bin), (&claude_src, &claude_bin)] {
+        let out = Command::new(&rustc)
+            .args([
+                "--edition",
+                "2021",
+                src.to_str().unwrap(),
+                "-o",
+                bin.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    }
+
+    struct RawPidGuard(u32);
+    impl Drop for RawPidGuard {
+        fn drop(&mut self) {
+            if self.0 > 1 {
+                let _ = Command::new("/bin/kill")
+                    .args(["-9", &self.0.to_string()])
+                    .output();
+            }
+        }
+    }
+
+    let resumed_sid_owned = format!("e2e-resume-{}", zeroside_core::new_id());
+    let resumed_sid = resumed_sid_owned.as_str();
+    let sess_dir = state_dir.join("sessions").join(resumed_sid);
+    let sess_tmp = sess_dir.join("tmp");
+    let sess_prefix = sess_dir.join("prefix");
+    fs::create_dir_all(&sess_tmp).unwrap();
+    fs::create_dir_all(&sess_prefix).unwrap();
+    fs::write(
+        sess_tmp.join("capture.dat"),
+        "keep across slow resume hook\n",
+    )
+    .unwrap();
+
+    // Seed `resumed_sid` as `Ended` in SQLite (simulating Turn 2 `--resume` before `SessionStart` finishes).
+    {
+        let now = now_unix_secs();
+        let ledger = Ledger::open(&state_dir.join("ledger.db")).unwrap();
+        ledger
+            .upsert_root(&GcRoot {
+                id: resumed_sid.into(),
+                kind: RootKind::Session,
+                agent_type: Some("claude-code".into()),
+                root_pid: None,
+                repo_root: Some(wt_resume.clone()),
+                worktree_path: None,
+                prefix_dir: Some(sess_prefix.clone()),
+                status: RootStatus::Ended,
+                created_at: now - 300,
+                last_seen_at: now - 120,
+                ended_at: Some(now - 120),
+            })
+            .unwrap();
+    }
+
+    // Spawn `claude --resume=<resumed_sid>` inside `wt_resume` FIRST (so any concurrent test
+    // daemon scanning the host OS process table immediately sees `resumed_sid` in `live_session_ids`),
+    // which BOTH spawns a sibling `codegraph-remote` MCP server AND runs `zeroside scan` as its child!
+    let mcp_pid_file = tmp.path().join("mcp.pid");
+    let child_scan_out = tmp.path().join("child-scan.json");
+    let zeroside_exe = env!("CARGO_BIN_EXE_zeroside");
+    let state_str = state_dir.to_string_lossy().into_owned();
+    let wt_resume_str = wt_resume.to_string_lossy().into_owned();
+
+    let mut claude_proc = ChildGuard::new(
+        Command::new(&claude_bin)
+            .args([
+                &format!("--resume={resumed_sid}"),
+                "--spawn-mcp",
+                helper_bin.to_str().unwrap(),
+                mcp_pid_file.to_str().unwrap(),
+                "--run-child-scan",
+                zeroside_exe,
+                &state_str,
+                &wt_resume_str,
+                child_scan_out.to_str().unwrap(),
+            ])
+            .current_dir(&wt_resume)
+            .env("HOME", &fake_home)
+            .env_remove("ZEROSIDE_SESSION_ID")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let claude_pid = claude_proc.id();
+    assert!(wait_until(Duration::from_secs(8), || mcp_pid_file.exists()));
+    let mcp_pid: u32 = fs::read_to_string(&mcp_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let _mcp_guard = RawPidGuard(mcp_pid);
+
+    // Spawn an independent background daemon carrying `ZEROSIDE_SESSION_ID=resumed_sid`
+    // (simulating `@tiktok-mcp/hdt/build/daemon-main.js` detached to ppid=1 with CWD outside worktree).
+    let detached_pid_file = tmp.path().join("detached.pid");
+    let detached_helper = ChildGuard::new(
+        Command::new(&helper_bin)
+            .args(["--pid-file", detached_pid_file.to_str().unwrap()])
+            .current_dir(tmp.path())
+            .env("ZEROSIDE_SESSION_ID", resumed_sid)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let detached_pid = detached_helper.id();
+    assert!(wait_until(Duration::from_secs(8), || detached_pid_file.exists()));
+    assert!(wait_until(Duration::from_secs(8), || child_scan_out.exists()));
+
+    // 1. Verify `zeroside scan` invoked AS A CHILD OF `claude` did NOT flag sibling `mcp_pid` or `wt_resume`!
+    let child_findings: Vec<Value> =
+        serde_json::from_slice(&fs::read(&child_scan_out).unwrap()).unwrap();
+    let canon_wt_resume = wt_resume.canonicalize().unwrap();
+    assert!(
+        !child_findings
+            .iter()
+            .any(|f| f["rollback_recipe"]["pid"] == json!(mcp_pid)),
+        "scan invoked inside claude must never flag claude's sibling MCP child: {child_findings:?}"
+    );
+    assert!(
+        !child_findings
+            .iter()
+            .any(|f| f["target_key"] == canon_wt_resume.to_string_lossy().as_ref()),
+        "scan invoked inside claude must never flag claude's own worktree: {child_findings:?}"
+    );
+
+    // 2. Start daemon BEFORE `SessionStart` updates `resumed_sid` in SQLite:
+    //    `--resume=<resumed_sid>` on live `claude` MUST protect `sess_tmp`, `sess_prefix`, and `detached_pid`!
+    let envs: Vec<(&str, &OsStr)> = vec![("HOME", fake_home.as_os_str())];
+    let mut daemon_guard = DaemonGuard::new(state_dir.clone(), fake_home.clone(), repo.clone());
+    assert_success(
+        &run_cli(
+            &[
+                "--state-dir",
+                &state_str,
+                "daemon",
+                "start",
+                "--no-docker-events",
+                "--poll-interval-ms",
+                "200",
+            ],
+            &repo,
+            &envs,
+            None,
+        ),
+        "daemon start",
+    );
+    let sock_path = state_dir.join("run").join("zerosided.sock");
+    let _ = daemon_reconcile_now(&sock_path);
+
+    assert!(
+        sess_tmp.join("capture.dat").is_file() && sess_prefix.is_dir(),
+        "live `claude --resume=<sid>` must protect session tmp and prefix even before SessionStart runs"
+    );
+    assert!(
+        is_pid_alive(detached_pid) && is_pid_alive(claude_pid) && is_pid_alive(mcp_pid),
+        "live `claude --resume=<sid>` must protect detached ZEROSIDE_SESSION_ID=<sid> helper"
+    );
+
+    // 3. Verify `touch_or_activate_hook_root` heals:
+    //    (a) a legacy active row with `repo_root = wt_resume`, `worktree_path = None`, dead `root_pid`, and stale `ended_at`
+    //    (b) an active session starting in primary `repo` and entering `wt_enter` mid-session (`EnterWorktree`).
+    let canon_repo = repo.canonicalize().unwrap();
+    let canon_wt_enter = wt_enter.canonicalize().unwrap();
+    {
+        let now = now_unix_secs();
+        let ledger = Ledger::open(&state_dir.join("ledger.db")).unwrap();
+        ledger
+            .upsert_root(&GcRoot {
+                id: resumed_sid.into(),
+                kind: RootKind::Session,
+                agent_type: Some("claude-code".into()),
+                root_pid: Some(999_998),
+                repo_root: Some(wt_resume.clone()),
+                worktree_path: None,
+                prefix_dir: Some(sess_prefix.clone()),
+                status: RootStatus::Active,
+                created_at: now - 300,
+                last_seen_at: now - 10,
+                ended_at: Some(now - 50),
+            })
+            .unwrap();
+        ledger
+            .upsert_root(&GcRoot {
+                id: "sess-enter-wt".into(),
+                kind: RootKind::Session,
+                agent_type: Some("claude-code".into()),
+                root_pid: Some(claude_pid),
+                repo_root: Some(repo.clone()),
+                worktree_path: None,
+                prefix_dir: None,
+                status: RootStatus::Active,
+                created_at: now - 60,
+                last_seen_at: now - 10,
+                ended_at: None,
+            })
+            .unwrap();
+    }
+
+    let heal_payload = json!({
+        "session_id": resumed_sid,
+        "cwd": wt_resume,
+        "agent_pid": claude_pid,
+    })
+    .to_string();
+    assert_success(
+        &run_cli(
+            &["--state-dir", &state_str, "hook", "claude-code", "stop"],
+            &wt_resume,
+            &envs,
+            Some(&heal_payload),
+        ),
+        "hook stop heal legacy row",
+    );
+
+    let enter_payload = json!({
+        "session_id": "sess-enter-wt",
+        "cwd": wt_enter,
+        "agent_pid": claude_pid,
+    })
+    .to_string();
+    assert_success(
+        &run_cli(
+            &["--state-dir", &state_str, "hook", "claude-code", "stop"],
+            &wt_enter,
+            &envs,
+            Some(&enter_payload),
+        ),
+        "hook stop enter worktree",
+    );
+
+    {
+        let ledger = Ledger::open(&state_dir.join("ledger.db")).unwrap();
+        let healed = ledger.get_root(resumed_sid).unwrap().unwrap();
+        assert_eq!(healed.status, RootStatus::Active);
+        assert_eq!(healed.ended_at, None, "stale ended_at must be cleared");
+        assert_eq!(
+            healed.root_pid,
+            Some(claude_pid),
+            "dead root_pid must refresh"
+        );
+        assert_eq!(
+            healed
+                .repo_root
+                .as_deref()
+                .map(|p| p.canonicalize().unwrap()),
+            Some(canon_repo.clone()),
+            "legacy worktree repo_root must normalize to common parent repo"
+        );
+        assert_eq!(
+            healed
+                .worktree_path
+                .as_deref()
+                .map(|p| p.canonicalize().unwrap()),
+            Some(canon_wt_resume.clone()),
+            "legacy missing worktree_path must populate"
+        );
+
+        let entered = ledger.get_root("sess-enter-wt").unwrap().unwrap();
+        assert_eq!(
+            entered
+                .worktree_path
+                .as_deref()
+                .map(|p| p.canonicalize().unwrap()),
+            Some(canon_wt_enter.clone()),
+            "EnterWorktree mid-session cwd transition must record worktree_path"
+        );
+    }
+
+    let repo_str = repo.to_string_lossy().into_owned();
+    let scan_raw = assert_success(
+        &run_cli(
+            &[
+                "--state-dir",
+                &state_str,
+                "--json",
+                "scan",
+                "--no-save",
+                "--repo",
+                &repo_str,
+            ],
+            &repo,
+            &envs,
+            None,
+        ),
+        "scan repo after EnterWorktree",
+    );
+    let scanned: Vec<Value> = serde_json::from_str(&scan_raw).unwrap();
+    assert!(
+        !scanned
+            .iter()
+            .any(|r| r["target_key"] == canon_wt_enter.to_string_lossy().as_ref()),
+        "newly entered worktree must be protected from stale scan: {scanned:?}"
+    );
+
+    claude_proc.kill_and_wait();
+    drop(detached_helper);
+    assert_success(
+        &run_cli(
+            &["--state-dir", &state_str, "daemon", "stop"],
+            &repo,
+            &envs,
+            None,
+        ),
+        "daemon stop",
+    );
+    daemon_guard.mark_stopped();
+}
+
+#[test]
+fn e2e_grace_window_pidless_resume_nested_monorepo_worktree_temp_and_print_flag_guard() {
+    let tmp = short_temp_dir("zfx");
+    let fake_home = tmp.path().join("h");
+    let state_dir = tmp.path().join("s");
+    let bin_dir = tmp.path().join("b");
+    let monorepo = tmp.path().join("live_revenue_monorepo");
+    for d in [&fake_home, &state_dir, &bin_dir, &monorepo] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    fs::write(
+        state_dir.join("config.toml"),
+        "session_grace_secs = 60\nsession_ttl_secs = 3600\ntrash_ttl_days = 7\n",
+    )
+    .unwrap();
+
+    let (claude_bin, helper_bin) = compile_mock_agent_and_helper(&bin_dir);
+
+    // 1. Set up monorepo with `.agents/` ignored in primary git index, plus git-tracked
+    // `tmp/fixture.txt` and `committed.tmp` so nested `.agents/worktrees/*` checkouts
+    // carry tracked temp-named entries that are NOT in `monorepo`'s `git ls-files`.
+    fs::create_dir_all(monorepo.join("tmp")).unwrap();
+    run_git(&monorepo, &["init", "-b", "main"]);
+    fs::write(monorepo.join(".gitignore"), ".agents/\n").unwrap();
+    fs::write(monorepo.join("tmp/fixture.txt"), "tracked fixture\n").unwrap();
+    fs::write(monorepo.join("committed.tmp"), "tracked tmp\n").unwrap();
+    run_git(&monorepo, &["add", "."]);
+    run_git(&monorepo, &["commit", "-m", "initial"]);
+
+    let wt_base = monorepo.join(".agents/worktrees");
+    fs::create_dir_all(&wt_base).unwrap();
+    let wt_active = wt_base.join("dsh-active-1");
+    let wt_stale = wt_base.join("dsh-stale-1");
+    run_git(
+        &monorepo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "agent/dsh-active-1",
+            wt_active.to_str().unwrap(),
+        ],
+    );
+    run_git(
+        &monorepo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "agent/dsh-stale-1",
+            wt_stale.to_str().unwrap(),
+        ],
+    );
+
+    let active_inflight = wt_active.join("claude-inflight.tmp");
+    let active_dot_tmp = wt_active.join(".tmp");
+    let active_preseeded = wt_active.join("preexisting.tmp");
+    let root_untracked = monorepo.join("root-junk.tmp");
+    fs::create_dir_all(&active_dot_tmp).unwrap();
+    fs::write(&active_inflight, "live scratch\n").unwrap();
+    fs::write(active_dot_tmp.join("state.json"), "{}\n").unwrap();
+    fs::write(&active_preseeded, "preexisting in active wt\n").unwrap();
+    fs::write(&root_untracked, "clean root junk\n").unwrap();
+
+    // Also create a nested git worktree inside an untracked `.tmp/` directory (`monorepo/.tmp/wt-nested`)
+    // plus a sibling untracked temp file (`monorepo/.tmp/sibling-junk.tmp`):
+    let root_dot_tmp = monorepo.join(".tmp");
+    fs::create_dir_all(&root_dot_tmp).unwrap();
+    let wt_in_dot_tmp = root_dot_tmp.join("wt-nested");
+    run_git(
+        &monorepo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/wt-in-dot-tmp",
+            wt_in_dot_tmp.to_str().unwrap(),
+        ],
+    );
+    fs::write(wt_in_dot_tmp.join("wip.txt"), "keep nested wt\n").unwrap();
+    let sibling_in_dot_tmp = root_dot_tmp.join("sibling-junk.tmp");
+    fs::write(&sibling_in_dot_tmp, "remove sibling tmp\n").unwrap();
+
+    // 2. Seed:
+    //    (a) `sess-grace-race` as `Active` with a DEAD `root_pid` (simulating an agent that
+    //        died within `session_grace_secs = 60` before reconcile) and an old `prefix_dir`;
+    //    (b) `sess-lazy-grace` as `Active` with a DEAD `root_pid` and an old `prefix_dir`,
+    //        resumed via `hook stop` (`touch_or_activate_hook_root`, without `SessionStart`);
+    //    (c) `claude:colon/sid` as `Active` (colon/slash sanitized on disk under `sessions/`);
+    //    (d) `sess-ended-pfx` as `Ended` with an old `prefix_dir`;
+    //    (e) `active_preseeded` already persisted as an unreachable `FsEntry` (`temp_file`)
+    //        in `ledger.db` before `wt_active` became active.
+    let grace_sid = format!("e2e-grace-{}", zeroside_core::new_id());
+    let lazy_grace_sid = format!("e2e-lazy-grace-{}", zeroside_core::new_id());
+    let colon_sid = format!("claude:live/{}", zeroside_core::new_id());
+    let colon_sanitized = zeroside_core::sanitize_session_dir_name(&colon_sid);
+    let colon_tmp_file = state_dir
+        .join("sessions")
+        .join(&colon_sanitized)
+        .join("tmp")
+        .join("inflight.sock");
+    fs::create_dir_all(colon_tmp_file.parent().unwrap()).unwrap();
+    fs::write(&colon_tmp_file, "active colonized session tmp\n").unwrap();
+
+    let ended_sid = format!("e2e-ended-pfx-{}", zeroside_core::new_id());
+    let old_prefix_a = state_dir.join("sessions").join(&grace_sid).join("prefix");
+    let old_prefix_lazy = state_dir
+        .join("sessions")
+        .join(&lazy_grace_sid)
+        .join("prefix");
+    let old_prefix_b = state_dir.join("sessions").join(&ended_sid).join("prefix");
+    {
+        let now = now_unix_secs();
+        let ledger = Ledger::open(&state_dir.join("ledger.db")).unwrap();
+        ledger
+            .upsert_root(&GcRoot {
+                id: grace_sid.clone(),
+                kind: RootKind::Session,
+                agent_type: Some("claude-code".into()),
+                root_pid: Some(999_996),
+                repo_root: Some(monorepo.clone()),
+                worktree_path: Some(wt_active.clone()),
+                prefix_dir: Some(old_prefix_a),
+                status: RootStatus::Active,
+                created_at: now - 120,
+                last_seen_at: now - 5,
+                ended_at: None,
+            })
+            .unwrap();
+        ledger.set_root_pid_start_time(&grace_sid, 4242).unwrap();
+
+        ledger
+            .upsert_root(&GcRoot {
+                id: lazy_grace_sid.clone(),
+                kind: RootKind::Session,
+                agent_type: Some("claude-code".into()),
+                root_pid: Some(999_994),
+                repo_root: Some(monorepo.clone()),
+                worktree_path: Some(wt_active.clone()),
+                prefix_dir: Some(old_prefix_lazy),
+                status: RootStatus::Active,
+                created_at: now - 120,
+                last_seen_at: now - 5,
+                ended_at: None,
+            })
+            .unwrap();
+        ledger
+            .set_root_pid_start_time(&lazy_grace_sid, 4243)
+            .unwrap();
+
+        ledger
+            .upsert_root(&GcRoot {
+                id: colon_sid.clone(),
+                kind: RootKind::Session,
+                agent_type: Some("claude-code".into()),
+                root_pid: None,
+                repo_root: Some(monorepo.clone()),
+                worktree_path: Some(wt_active.clone()),
+                prefix_dir: None,
+                status: RootStatus::Active,
+                created_at: now - 10,
+                last_seen_at: now,
+                ended_at: None,
+            })
+            .unwrap();
+
+        ledger
+            .upsert_root(&GcRoot {
+                id: ended_sid.clone(),
+                kind: RootKind::Session,
+                agent_type: Some("claude-code".into()),
+                root_pid: Some(999_995),
+                repo_root: Some(monorepo.clone()),
+                worktree_path: None,
+                prefix_dir: Some(old_prefix_b),
+                status: RootStatus::Ended,
+                created_at: now - 300,
+                last_seen_at: now - 180,
+                ended_at: Some(now - 180),
+            })
+            .unwrap();
+
+        let canon_preseeded = active_preseeded.canonicalize().unwrap();
+        ledger
+            .upsert_resource(&zeroside_core::ResourceRecord {
+                id: zeroside_core::new_id(),
+                provider: "temp".into(),
+                kind: zeroside_core::ResourceKind::FsEntry,
+                target_key: canon_preseeded.to_string_lossy().into_owned(),
+                display_name: "preexisting.tmp".into(),
+                trigger_cmd: None,
+                confidence: zeroside_core::Confidence::High,
+                risk_level: zeroside_core::RiskLevel::Low,
+                state: zeroside_core::ResourceState::Active,
+                memory_bytes: 0,
+                disk_bytes: 24,
+                rollback_recipe: json!({
+                    "entity": "temp_file",
+                    "path": canon_preseeded,
+                }),
+                created_at: now - 60,
+                updated_at: now - 60,
+            })
+            .unwrap();
+    }
+
+    let state_str = state_dir.to_string_lossy().into_owned();
+    let envs: Vec<(&str, &OsStr)> = vec![("HOME", fake_home.as_os_str())];
+
+    // Trigger `SessionStart` for both `grace_sid` (still `Active` with dead PID) and `ended_sid`
+    // WITHOUT `CLAUDE_ENV_FILE`, `wrap`, or `agent_pid`:
+    // both must clear dead `root_pid` / `root_pid_start_time` AND clear non-injected `prefix_dir`.
+    for sid in [&grace_sid, &ended_sid] {
+        let payload = json!({
+            "session_id": sid,
+            "cwd": wt_active,
+        })
+        .to_string();
+        assert_success(
+            &run_cli(
+                &[
+                    "--state-dir",
+                    &state_str,
+                    "hook",
+                    "claude-code",
+                    "session-start",
+                ],
+                &wt_active,
+                &envs,
+                Some(&payload),
+            ),
+            "hook session-start clears dead pid and stale prefix_dir",
+        );
+    }
+
+    // Also trigger lazy `hook claude-code stop` (`touch_or_activate_hook_root`, no `SessionStart`)
+    // for `lazy_grace_sid` during the 60s grace window: must also clear dead PID AND stale prefix_dir!
+    {
+        let lazy_payload = json!({
+            "session_id": lazy_grace_sid,
+            "cwd": wt_active,
+        })
+        .to_string();
+        assert_success(
+            &run_cli(
+                &["--state-dir", &state_str, "hook", "claude-code", "stop"],
+                &wt_active,
+                &envs,
+                Some(&lazy_payload),
+            ),
+            "hook stop clears dead pid and stale prefix_dir during grace window",
+        );
+    }
+
+    {
+        let now = now_unix_secs();
+        let ledger = Ledger::open(&state_dir.join("ledger.db")).unwrap();
+        for sid in [&grace_sid, &lazy_grace_sid, &ended_sid] {
+            let r = ledger.get_root(sid).unwrap().unwrap();
+            assert_eq!(r.status, RootStatus::Active);
+            assert_eq!(
+                r.root_pid, None,
+                "dead root_pid must be cleared for `{sid}`"
+            );
+            assert_eq!(
+                ledger.get_root_pid_start_time(sid).unwrap(),
+                None,
+                "stale root_pid_start_time must be cleared for `{sid}`"
+            );
+            assert_eq!(
+                r.prefix_dir, None,
+                "uninjected old prefix_dir must be cleared on SessionStart for `{sid}`"
+            );
+        }
+
+        // Backdate `grace_sid.last_seen_at` to `now - 90` (> 60s grace, < 3600s TTL)
+        // to simulate a 90-second LLM inference turn without tool calls.
+        let mut aged = ledger.get_root(&grace_sid).unwrap().unwrap();
+        aged.last_seen_at = now - 90;
+        ledger.upsert_root(&aged).unwrap();
+    }
+
+    // 3. Also launch `claude -p mcp-server --add-dir mcp-server` inside `wt_active` spawning an MCP child:
+    //    `-p` and `--add-dir` must NOT misclassify `claude` as a passive MCP server!
+    struct RawPidGuard(u32);
+    impl Drop for RawPidGuard {
+        fn drop(&mut self) {
+            if self.0 > 1 {
+                let _ = Command::new("/bin/kill")
+                    .args(["-9", &self.0.to_string()])
+                    .output();
+            }
+        }
+    }
+
+    let mcp_pid_file = tmp.path().join("mcp-print.pid");
+    let mut claude_proc = ChildGuard::new(
+        Command::new(&claude_bin)
+            .args([
+                "-p",
+                "mcp-server",
+                "--add-dir",
+                "mcp-server",
+                "--spawn-mcp",
+                helper_bin.to_str().unwrap(),
+                mcp_pid_file.to_str().unwrap(),
+            ])
+            .current_dir(&wt_active)
+            .env("HOME", &fake_home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let claude_pid = claude_proc.id();
+    assert!(wait_until(Duration::from_secs(8), || mcp_pid_file.exists()));
+    let mcp_pid: u32 = fs::read_to_string(&mcp_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let _mcp_guard = RawPidGuard(mcp_pid);
+
+    // 4. Start daemon + run `reconcile_now`, then run `zeroside clean --apply --yes` against BOTH
+    //    `monorepo` and `wt_active` directly!
+    let mut daemon_guard = DaemonGuard::new(state_dir.clone(), fake_home.clone(), monorepo.clone());
+    assert_success(
+        &run_cli(
+            &[
+                "--state-dir",
+                &state_str,
+                "daemon",
+                "start",
+                "--no-docker-events",
+                "--poll-interval-ms",
+                "200",
+            ],
+            &monorepo,
+            &envs,
+            None,
+        ),
+        "daemon start",
+    );
+    let sock_path = state_dir.join("run").join("zerosided.sock");
+    let _ = daemon_reconcile_now(&sock_path);
+
+    let monorepo_str = monorepo.to_string_lossy().into_owned();
+    let wt_active_str = wt_active.to_string_lossy().into_owned();
+    assert_success(
+        &run_cli(
+            &[
+                "--state-dir",
+                &state_str,
+                "clean",
+                "--apply",
+                "--yes",
+                "--repo",
+                &monorepo_str,
+            ],
+            &monorepo,
+            &envs,
+            None,
+        ),
+        "clean monorepo",
+    );
+    assert_success(
+        &run_cli(
+            &[
+                "--state-dir",
+                &state_str,
+                "clean",
+                "--apply",
+                "--yes",
+                "--repo",
+                &wt_active_str,
+            ],
+            &wt_active,
+            &envs,
+            None,
+        ),
+        "clean active worktree directly",
+    );
+
+    // Verify:
+    // - `grace_sid` remained `Active` past 60s grace (not falsely marked `Crashed`)
+    // - `claude -p mcp-server` and its `codegraph-remote` child remained alive
+    // - All temp files in `wt_active` (including preseeded `preexisting.tmp`) survived
+    // - Git-tracked `tmp/fixture.txt` and `committed.tmp` inside `wt_stale` survived
+    // - Untracked `root-junk.tmp` in primary `monorepo` WAS cleaned
+    {
+        let ledger = Ledger::open(&state_dir.join("ledger.db")).unwrap();
+        let grace_after = ledger.get_root(&grace_sid).unwrap().unwrap();
+        assert_eq!(
+            grace_after.status,
+            RootStatus::Active,
+            "90s-elapsed PID-less active session must stay Active under session_ttl_secs=3600"
+        );
+    }
+    assert!(
+        is_pid_alive(claude_pid) && is_pid_alive(mcp_pid),
+        "`claude -p mcp-server` and its MCP child must remain alive"
+    );
+    assert!(
+        active_inflight.is_file()
+            && active_dot_tmp.join("state.json").is_file()
+            && active_preseeded.is_file(),
+        "temp files inside active worktree must never be auto-cleaned while active"
+    );
+    assert!(
+        wt_stale.join("tmp/fixture.txt").is_file() && wt_stale.join("committed.tmp").is_file(),
+        "git-tracked temp-named files inside nested stale worktree must never be deleted by outer monorepo scan"
+    );
+    assert!(
+        wt_in_dot_tmp.join("wip.txt").is_file(),
+        "nested worktree inside untracked `.tmp/` must never be trashed as part of `.tmp`"
+    );
+    assert!(
+        !sibling_in_dot_tmp.exists(),
+        "untracked sibling temp file inside `.tmp/` should still be cleaned"
+    );
+    assert!(
+        colon_tmp_file.is_file(),
+        "active session with colon/slash ID must have its sanitized `sessions/<dir>/tmp` protected"
+    );
+    assert!(
+        !root_untracked.exists(),
+        "untracked root-junk.tmp in primary monorepo should be quarantined"
+    );
+
+    claude_proc.kill_and_wait();
+    assert_success(
+        &run_cli(
+            &["--state-dir", &state_str, "daemon", "stop"],
+            &monorepo,
+            &envs,
+            None,
+        ),
+        "daemon stop",
+    );
+    daemon_guard.mark_stopped();
 }

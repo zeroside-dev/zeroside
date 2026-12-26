@@ -923,11 +923,32 @@ async fn execute_batch_clean(
     } else {
         CleanupMode::SoftTrash
     };
+    let active_guard = if force {
+        None
+    } else {
+        crate::shared::capture_active_runtime_guard(ledger).ok()
+    };
 
     for id in target_ids {
         let Some(item) = app.items.iter().find(|i| i.record.id == id).cloned() else {
             continue;
         };
+        if active_guard
+            .as_ref()
+            .is_some_and(|g| crate::shared::is_active_protected_record(&item.record, g))
+        {
+            fail_count += 1;
+            let err =
+                "protected by active coding agent session; press 'f' (force) to override".into();
+            if first_error.is_none() {
+                first_error = Some(err);
+            }
+            app.summary.failed_items.push((
+                item.record.display_name,
+                "protected by active coding agent session; press 'f' (force) to override".into(),
+            ));
+            continue;
+        }
         let Some(provider) = registry.get(&item.record.provider) else {
             fail_count += 1;
             let err = format!("unknown provider `{}`", item.record.provider);
@@ -1294,16 +1315,14 @@ async fn load_tui_items(
         if !quiet {
             eprintln!("zeroside: scanning host side effects...");
         }
-        let active_session_ids = ledger
-            .list_roots(Some(zeroside_core::RootStatus::Active))?
-            .into_iter()
-            .map(|r| r.id)
-            .collect();
+        let active_state = crate::shared::collect_active_scan_state(ledger)?;
         let repo_root = opts.repo.clone().or_else(|| std::env::current_dir().ok());
         let ctx = ScanContext {
             repo_root,
             explicit_repo: opts.explicit_repo,
-            active_session_ids,
+            active_session_ids: active_state.active_session_ids,
+            active_root_pids: active_state.active_root_pids,
+            active_worktrees: active_state.active_worktrees,
             include_global_roots: opts.include_global_roots,
             workspace_dirs: opts.workspace_dirs.clone(),
             stale_worktrees: Vec::new(),
@@ -1332,9 +1351,13 @@ async fn load_tui_items(
     }
 
     let policy = PolicyEngine::new();
+    let active_guard = crate::shared::capture_active_runtime_guard(ledger)?;
     let mut records = ledger.find_unreachable_resources()?;
     records.retain(|r| {
         if crate::shared::is_pinned_record(r, &promoted_targets) {
+            return false;
+        }
+        if crate::shared::is_active_protected_record(r, &active_guard) {
             return false;
         }
         if !opts.provider_filters.is_empty()

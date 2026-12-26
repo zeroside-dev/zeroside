@@ -128,6 +128,83 @@ impl ResourceProvider for TempFileProvider {
             .map(PathBuf::from)
             .ok_or_else(|| anyhow::anyhow!("temp rollback_recipe missing `path`"))?;
 
+        if mode != CleanupMode::Force {
+            let entity = res
+                .rollback_recipe
+                .get("entity")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if matches!(entity, "session_tmp" | "session_prefix")
+                && let Some(sid) = res
+                    .rollback_recipe
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                && crate::process::is_session_used_by_live_coding_agent(sid)
+            {
+                return Ok(CleanupReceipt {
+                    id: receipt_id,
+                    resource_id: res.id.clone(),
+                    action: CleanupAction::Trash,
+                    trash_path: None,
+                    undo_recipe: None,
+                    status: ReceiptStatus::Failed,
+                    error_message: Some(format!(
+                        "session `{sid}` is actively in use by a live coding agent; pass --force to override"
+                    )),
+                    executed_at: now_unix_secs(),
+                });
+            }
+            if matches!(entity, "temp_file" | "temp_dir") {
+                let mut check_dirs = Vec::new();
+                if let Some(wt_root) = crate::worktree::find_enclosing_agent_worktree_root(&path) {
+                    check_dirs.push(wt_root);
+                }
+                if entity == "temp_dir" && path.is_dir() {
+                    if !check_dirs.iter().any(|d| path.starts_with(d)) {
+                        check_dirs.push(path.clone());
+                    }
+                    if measure_temp_dir_without_nested_git(&path).is_none() {
+                        return Ok(CleanupReceipt {
+                            id: receipt_id,
+                            resource_id: res.id.clone(),
+                            action: CleanupAction::Trash,
+                            trash_path: None,
+                            undo_recipe: None,
+                            status: ReceiptStatus::Failed,
+                            error_message: Some(format!(
+                                "temporary directory {} contains a nested git repository/worktree; pass --force to override",
+                                path.display()
+                            )),
+                            executed_at: now_unix_secs(),
+                        });
+                    }
+                }
+                for guard_dir in check_dirs {
+                    let live_agents = crate::process::find_live_coding_agents_under_dir(&guard_dir);
+                    if !live_agents.is_empty() {
+                        let summary = live_agents
+                            .iter()
+                            .map(|p| format!("{} (pid {})", p.name, p.pid))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return Ok(CleanupReceipt {
+                            id: receipt_id,
+                            resource_id: res.id.clone(),
+                            action: CleanupAction::Trash,
+                            trash_path: None,
+                            undo_recipe: None,
+                            status: ReceiptStatus::Failed,
+                            error_message: Some(format!(
+                                "active coding agent running inside {}: {summary}; pass --force to override",
+                                guard_dir.display()
+                            )),
+                            executed_at: now_unix_secs(),
+                        });
+                    }
+                }
+            }
+        }
+
         let Ok(meta) = fs::symlink_metadata(&path) else {
             return Ok(CleanupReceipt {
                 id: receipt_id,
@@ -254,6 +331,17 @@ fn scan_temp_blocking_with_home(
     let canonical_home = home_dir
         .canonicalize()
         .unwrap_or_else(|_| home_dir.to_path_buf());
+    let active_worktrees = crate::worktree::collect_active_worktree_roots(ctx);
+    let mut excluded_subtrees: HashSet<PathBuf> = HashSet::new();
+    for wt in &active_worktrees {
+        excluded_subtrees.insert(crate::worktree::canonicalize_lossy(wt));
+    }
+    for wt in &ctx.stale_worktrees {
+        excluded_subtrees.insert(crate::worktree::canonicalize_lossy(wt));
+    }
+    for wt in &ctx.protected_worktrees {
+        excluded_subtrees.insert(crate::worktree::canonicalize_lossy(wt));
+    }
 
     let mut seen_roots: HashSet<PathBuf> = HashSet::new();
     if let Some(ref candidate) = ctx.repo_root
@@ -266,8 +354,15 @@ fn scan_temp_blocking_with_home(
             .unwrap_or_else(|_| candidate.clone());
         if seen_roots.insert(canonical.clone())
             && passes_repo_safety_guard(&canonical, ctx.explicit_repo, &canonical_home)
+            && !crate::worktree::is_path_in_active_worktree(&canonical, &active_worktrees)
         {
-            scan_repo_tree(&canonical, &patterns, &mut discovered);
+            scan_repo_tree(
+                &canonical,
+                &patterns,
+                &active_worktrees,
+                &excluded_subtrees,
+                &mut discovered,
+            );
         }
     }
 
@@ -417,7 +512,13 @@ fn bytes_to_pathbuf(bytes: &[u8]) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(bytes).as_ref())
 }
 
-fn scan_repo_tree(root: &Path, patterns: &[String], discovered: &mut Vec<DiscoveredResource>) {
+fn scan_repo_tree(
+    root: &Path,
+    patterns: &[String],
+    active_worktrees: &[PathBuf],
+    excluded_subtrees: &HashSet<PathBuf>,
+    discovered: &mut Vec<DiscoveredResource>,
+) {
     let tracked = collect_git_tracked(root);
     let mut stack = vec![root.to_path_buf()];
 
@@ -436,6 +537,9 @@ fn scan_repo_tree(root: &Path, patterns: &[String], discovered: &mut Vec<Discove
             }
             let file_name = entry.file_name();
             let name = file_name.to_string_lossy();
+            if name == ".git" {
+                continue;
+            }
             let Ok(rel) = path.strip_prefix(root) else {
                 continue;
             };
@@ -444,12 +548,29 @@ fn scan_repo_tree(root: &Path, patterns: &[String], discovered: &mut Vec<Discove
                 if SKIP_DIRS.contains(&name.as_ref()) {
                     continue;
                 }
+                // Never cross into a nested git worktree, submodule, or child repository
+                // (whose `.git` directory or gitlink file owns its own tracked index), and
+                // never traverse active/stale/protected worktree roots from an outer scan.
+                if fs::symlink_metadata(path.join(".git")).is_ok() {
+                    continue;
+                }
+                let canon_dir = crate::worktree::canonicalize_lossy(&path);
+                if excluded_subtrees.contains(&canon_dir)
+                    || crate::worktree::is_path_in_active_worktree(&canon_dir, active_worktrees)
+                {
+                    continue;
+                }
                 if matches_any_pattern(&name, patterns) {
-                    if tracked.prefixes.contains(rel) {
-                        // Never flag a directory containing tracked files as a whole; descend instead.
+                    let encloses_excluded_or_active =
+                        active_worktrees.iter().any(|wt| wt.starts_with(&canon_dir))
+                            || excluded_subtrees
+                                .iter()
+                                .any(|sub| sub.starts_with(&canon_dir));
+                    if tracked.prefixes.contains(rel) || encloses_excluded_or_active {
+                        // Never flag a directory containing tracked files or an active/excluded
+                        // worktree as a whole; descend instead.
                         stack.push(path);
-                    } else {
-                        let disk_bytes = measure_dir_bytes(&path);
+                    } else if let Some(disk_bytes) = measure_temp_dir_without_nested_git(&path) {
                         let rel_disp = rel.display().to_string();
                         discovered.push(DiscoveredResource {
                             provider: "temp".into(),
@@ -471,6 +592,10 @@ fn scan_repo_tree(root: &Path, patterns: &[String], discovered: &mut Vec<Discove
                                 "path": path,
                             }),
                         });
+                    } else {
+                        // `path` encloses a nested `.git` repository or linked worktree; descend
+                        // so the nested checkout itself is skipped while sibling temp files are scanned.
+                        stack.push(path);
                     }
                 } else {
                     stack.push(path);
@@ -531,7 +656,11 @@ fn scan_sessions_dir(
             continue;
         }
         let sid = entry.file_name().to_string_lossy().into_owned();
-        if ctx.active_session_ids.iter().any(|active| active == &sid) {
+        if ctx
+            .active_session_ids
+            .iter()
+            .any(|active| active == &sid || zeroside_core::sanitize_session_dir_name(active) == sid)
+        {
             continue;
         }
 
@@ -637,6 +766,35 @@ fn glob_match(pattern: &str, text: &str) -> bool {
         pi += 1;
     }
     pi == p.len()
+}
+
+fn measure_temp_dir_without_nested_git(root: &Path) -> Option<u64> {
+    let mut stack = vec![root.to_path_buf()];
+    let mut total = 0u64;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if entry.file_name() == ".git" {
+                return None;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_file() {
+                if let Ok(meta) = entry.metadata() {
+                    total = total.saturating_add(meta.len());
+                }
+            } else if ft.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    Some(total)
 }
 
 fn measure_dir_bytes(root: &Path) -> u64 {
@@ -1082,5 +1240,217 @@ mod tests {
         assert_eq!(rcpt.status, ReceiptStatus::Success);
         assert!(rcpt.trash_path.is_some());
         assert!(!codex_tmp.exists());
+    }
+
+    #[test]
+    fn skips_nested_worktrees_and_active_worktree_direct_scans_preserving_tracked_files() {
+        let tmp = TempDir::new().unwrap();
+        let fake_home = tmp.path().join("home");
+        let monorepo = tmp.path().join("live_revenue_monorepo");
+        fs::create_dir_all(&fake_home).unwrap();
+        fs::create_dir_all(monorepo.join("tmp")).unwrap();
+
+        run_git(&monorepo, &["init", "-b", "main"]);
+        fs::write(monorepo.join(".gitignore"), ".agents/\n").unwrap();
+        fs::write(monorepo.join("tmp/tracked_fixture.txt"), "keep").unwrap();
+        fs::write(monorepo.join("tracked.tmp"), "keep tracked tmp").unwrap();
+        run_git(&monorepo, &["add", "."]);
+        run_git(&monorepo, &["commit", "-m", "initial"]);
+
+        // Nested `.agents/worktrees/*` linked worktrees inside the monorepo:
+        let wt_root = monorepo.join(".agents").join("worktrees");
+        fs::create_dir_all(&wt_root).unwrap();
+        let active_wt = wt_root.join("dsh-active");
+        let stale_wt = wt_root.join("dsh-stale");
+        run_git(
+            &monorepo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "agent/dsh-active",
+                active_wt.to_str().unwrap(),
+            ],
+        );
+        run_git(
+            &monorepo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "agent/dsh-stale",
+                stale_wt.to_str().unwrap(),
+            ],
+        );
+
+        // Nested standalone git repo whose directory name itself matches `*.tmp`:
+        let nested_repo_tmp = monorepo.join("subrepo.tmp");
+        fs::create_dir_all(&nested_repo_tmp).unwrap();
+        run_git(&nested_repo_tmp, &["init", "-b", "main"]);
+        fs::write(nested_repo_tmp.join("inside.tmp"), "nested repo file").unwrap();
+
+        // Untracked temp files inside active worktree, stale worktree, and primary monorepo:
+        fs::write(active_wt.join("claude-inflight.tmp"), "live scratch").unwrap();
+        fs::create_dir_all(active_wt.join(".tmp")).unwrap();
+        fs::write(active_wt.join(".tmp/state.json"), "{}").unwrap();
+        fs::write(stale_wt.join("stale-untracked.tmp"), "leftover").unwrap();
+        fs::write(monorepo.join("root-untracked.tmp"), "root junk").unwrap();
+
+        // 1. Scanning from `monorepo` must NOT cross into nested `.git` worktrees / sub-repos,
+        // so neither tracked `tmp/tracked_fixture.txt` & `tracked.tmp` inside `dsh-stale` nor
+        // live temp files inside `dsh-active` nor `subrepo.tmp` are flagged.
+        let mono_findings = scan_temp_blocking_with_home(
+            &ScanContext {
+                repo_root: Some(monorepo.clone()),
+                active_worktrees: vec![active_wt.clone()],
+                include_global_roots: false,
+                ..Default::default()
+            },
+            &fake_home,
+        )
+        .unwrap();
+        assert_eq!(mono_findings.len(), 1, "got {mono_findings:?}");
+        assert_eq!(mono_findings[0].display_name, "root-untracked.tmp");
+
+        // 2. Directly scanning `active_wt` (or a subdirectory inside `active_wt`) must skip it.
+        let active_sub = active_wt.join("sub");
+        fs::create_dir_all(&active_sub).unwrap();
+        for target in [&active_wt, &active_sub] {
+            let direct_active = scan_temp_blocking_with_home(
+                &ScanContext {
+                    repo_root: Some(target.clone()),
+                    explicit_repo: true,
+                    active_worktrees: vec![active_wt.clone()],
+                    include_global_roots: false,
+                    ..Default::default()
+                },
+                &fake_home,
+            )
+            .unwrap();
+            assert!(
+                direct_active.is_empty(),
+                "direct scan of active worktree {} must return 0 items, got {direct_active:?}",
+                target.display()
+            );
+        }
+
+        // 3. Directly scanning inactive `stale_wt` uses `stale_wt`'s own `git ls-files`,
+        // protecting tracked `tmp/tracked_fixture.txt` & `tracked.tmp` while finding `stale-untracked.tmp`.
+        let direct_stale = scan_temp_blocking_with_home(
+            &ScanContext {
+                repo_root: Some(stale_wt.clone()),
+                explicit_repo: true,
+                active_worktrees: vec![active_wt.clone()],
+                include_global_roots: false,
+                ..Default::default()
+            },
+            &fake_home,
+        )
+        .unwrap();
+        assert_eq!(direct_stale.len(), 1, "got {direct_stale:?}");
+        assert_eq!(direct_stale[0].display_name, "stale-untracked.tmp");
+    }
+
+    #[tokio::test]
+    async fn protects_untracked_tmp_enclosing_nested_worktree_and_sanitized_active_session_ids() {
+        let tmp = TempDir::new().unwrap();
+        let fake_home = tmp.path().join("home");
+        let sessions_dir = tmp.path().join("sessions");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&fake_home).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+
+        run_git(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join("README.md"), "root\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "init"]);
+
+        // Create an untracked `repo/.tmp/` parent directory containing a linked worktree
+        // `repo/.tmp/wt-inside` AND a genuine untracked sibling file `repo/.tmp/scratch.tmp`.
+        let untracked_tmp = repo.join(".tmp");
+        fs::create_dir_all(&untracked_tmp).unwrap();
+        let wt_inside = untracked_tmp.join("wt-inside");
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "agent/wt-inside",
+                wt_inside.to_str().unwrap(),
+            ],
+        );
+        fs::write(wt_inside.join("important.txt"), "inside worktree\n").unwrap();
+        fs::write(untracked_tmp.join("scratch.tmp"), "sibling junk\n").unwrap();
+
+        // Create active session dirs for `"claude:sess/42"` (sanitized on disk as `claude_sess_42`).
+        let sanitized_dir = sessions_dir.join("claude_sess_42");
+        fs::create_dir_all(sanitized_dir.join("tmp")).unwrap();
+        fs::create_dir_all(sanitized_dir.join("prefix")).unwrap();
+        fs::write(sanitized_dir.join("tmp/live.sock"), "active").unwrap();
+
+        let findings = scan_temp_blocking_with_home(
+            &ScanContext {
+                repo_root: Some(repo.clone()),
+                sessions_dir: Some(sessions_dir.clone()),
+                active_session_ids: vec!["claude:sess/42".into()],
+                include_global_roots: false,
+                ..Default::default()
+            },
+            &fake_home,
+        )
+        .unwrap();
+
+        // Must NOT emit `.tmp` as a whole `temp_dir`, and must NOT emit `session:claude_sess_42/*`;
+        // only `.tmp/scratch.tmp` is flagged.
+        assert_eq!(findings.len(), 1, "got {findings:?}");
+        assert_eq!(findings[0].display_name, ".tmp/scratch.tmp");
+
+        // Non-force cleanup must also refuse a synthetic `temp_dir` pointing at `repo/.tmp`
+        // because it encloses a nested `.git` worktree.
+        let provider = TempFileProvider::new();
+        let cleanup_ctx = CleanupContext::new(tmp.path().join("trash"));
+        let synthetic_tmp_dir = ResourceRecord {
+            id: new_id(),
+            provider: "temp".into(),
+            kind: ResourceKind::FsEntry,
+            target_key: untracked_tmp.to_string_lossy().into_owned(),
+            display_name: ".tmp".into(),
+            trigger_cmd: None,
+            confidence: Confidence::High,
+            risk_level: RiskLevel::Low,
+            state: zeroside_core::ResourceState::Active,
+            memory_bytes: 0,
+            disk_bytes: 64,
+            rollback_recipe: serde_json::json!({
+                "entity": "temp_dir",
+                "path": untracked_tmp,
+            }),
+            created_at: 0,
+            updated_at: 0,
+        };
+        let rcpt = provider
+            .cleanup(&synthetic_tmp_dir, CleanupMode::SoftTrash, &cleanup_ctx)
+            .await
+            .unwrap();
+        assert_eq!(rcpt.status, ReceiptStatus::Failed);
+        assert!(wt_inside.join("important.txt").is_file());
+
+        // Once `"claude:sess/42"` ends (active_session_ids empty), both `tmp` and `prefix` are discovered.
+        let ended_findings = scan_temp_blocking_with_home(
+            &ScanContext {
+                sessions_dir: Some(sessions_dir),
+                include_global_roots: false,
+                ..Default::default()
+            },
+            &fake_home,
+        )
+        .unwrap();
+        let names: HashSet<String> = ended_findings
+            .iter()
+            .map(|f| f.display_name.clone())
+            .collect();
+        assert!(names.contains("session:claude_sess_42/tmp"));
+        assert!(names.contains("session:claude_sess_42/prefix"));
     }
 }

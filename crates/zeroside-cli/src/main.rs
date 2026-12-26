@@ -495,6 +495,7 @@ async fn handle_scan(
 
     if no_save && json_out {
         let pinned_set = shared::collect_pinned_set(&ledger, cfg)?;
+        let active_guard = shared::capture_active_runtime_guard(&ledger)?;
         let persisted_unreachable = ledger.find_unreachable_resources()?;
         let mut unified_findings = Vec::new();
         let mut seen_keys: HashSet<(String, String)> = HashSet::new();
@@ -523,6 +524,7 @@ async fn handle_scan(
                 &provider_filters,
                 effective_repo_filter,
                 include_global,
+                Some(&active_guard),
             ) {
                 continue;
             }
@@ -696,6 +698,7 @@ async fn handle_clean(
             session_id: session.as_deref(),
             resource_id: id.as_deref(),
             repo_filter: repo.as_deref(),
+            force,
         },
     )?;
 
@@ -1120,7 +1123,7 @@ async fn handle_wrap(
         shared::ensure_session_dirs(&cfg.sessions_dir(), &session_id, use_ephemeral_prefix)?;
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let repo_root = shared::find_git_toplevel(&cwd);
+    let (repo_root, worktree_path) = shared::resolve_git_context(&cwd);
 
     let mut child_env: BTreeMap<String, String> = BTreeMap::new();
     child_env.insert(SESSION_ENV_KEY.into(), session_id.clone());
@@ -1151,7 +1154,7 @@ async fn handle_wrap(
         agent_type: agent,
         root_pid: None,
         repo_root: repo_root.clone(),
-        worktree_path: None,
+        worktree_path: worktree_path.clone(),
         prefix_dir: prefix_dir.clone(),
         status: RootStatus::Active,
         created_at: now,
@@ -1166,7 +1169,7 @@ async fn handle_wrap(
         session_id: session_id.clone(),
         cwd: cwd.clone(),
         repo_root: repo_root.clone(),
-        worktree_path: None,
+        worktree_path: worktree_path.clone(),
         prefix_dir: prefix_dir.clone(),
         env: child_env.clone(),
     };
@@ -1376,18 +1379,58 @@ async fn handle_hook_inner(
                 .clone()
                 .or_else(|| std::env::current_dir().ok())
                 .unwrap_or_else(|| PathBuf::from("."));
-            let repo_root = existing
-                .as_ref()
-                .and_then(|r| r.repo_root.clone())
-                .or_else(|| shared::find_git_toplevel(&cwd));
+            let (detected_repo_root, detected_worktree_path) = shared::resolve_git_context(&cwd);
+            let repo_root =
+                detected_repo_root.or_else(|| existing.as_ref().and_then(|r| r.repo_root.clone()));
+            let worktree_path = detected_worktree_path.or_else(|| {
+                existing
+                    .as_ref()
+                    .and_then(shared::extract_worktree_from_root)
+            });
 
             let env_file = std::env::var("CLAUDE_ENV_FILE")
                 .ok()
                 .filter(|s| !s.is_empty());
+            let wrap_prefix = detect_active_wrap_prefix(&ledger, &session_id, existing.as_ref());
 
-            let (tmp_dir, prefix_dir) = if let Some(wrap_prefix) =
-                detect_active_wrap_prefix(&ledger, &session_id, existing.as_ref())
+            let detected_pid = detect_agent_ancestor_pid(agent, &input.raw);
+            let existing_start = ledger.get_root_pid_start_time(&session_id).ok().flatten();
+            let root_pid = detected_pid.or_else(|| {
+                existing.as_ref().and_then(|r| {
+                    if r.status == RootStatus::Active {
+                        r.root_pid
+                            .filter(|&pid| shared::is_pid_alive_with_start(pid, existing_start))
+                    } else {
+                        None
+                    }
+                })
+            });
+
+            // Register the active session root in SQLite BEFORE creating `sessions/<id>/tmp`
+            // and `prefix` on disk so a concurrent `TempFileProvider` sweep can never observe
+            // newly created session directories without an active root.
+            let now = now_unix_secs();
+            let mut root = GcRoot {
+                id: session_id.clone(),
+                kind: RootKind::Session,
+                agent_type: Some(agent.as_str().to_string()),
+                root_pid,
+                repo_root,
+                worktree_path,
+                prefix_dir: wrap_prefix.clone(),
+                status: RootStatus::Active,
+                created_at: existing.as_ref().map(|r| r.created_at).unwrap_or(now),
+                last_seen_at: now,
+                ended_at: None,
+            };
+            ledger.upsert_root(&root)?;
+            if let Some(pid) = root_pid
+                && let Some(start_time) = shared::get_pid_start_time(pid)
             {
+                let _ = ledger.set_root_pid_start_time(&session_id, start_time);
+            }
+
+            let (tmp_dir, prefix_dir) = if let Some(wrap_prefix) = wrap_prefix {
                 let (tmp_dir, _) =
                     shared::ensure_session_dirs(&cfg.sessions_dir(), &session_id, false)?;
                 if let Some(ref env_path) = env_file {
@@ -1438,27 +1481,9 @@ async fn handle_hook_inner(
             };
             let _ = &tmp_dir;
 
-            let detected_pid = detect_agent_ancestor_pid(agent, &input.raw);
-            let root_pid = detected_pid.or_else(|| existing.as_ref().and_then(|r| r.root_pid));
-            let now = now_unix_secs();
-            let root = GcRoot {
-                id: session_id.clone(),
-                kind: RootKind::Session,
-                agent_type: Some(agent.as_str().to_string()),
-                root_pid,
-                repo_root,
-                worktree_path: None,
-                prefix_dir,
-                status: RootStatus::Active,
-                created_at: existing.as_ref().map(|r| r.created_at).unwrap_or(now),
-                last_seen_at: now,
-                ended_at: None,
-            };
-            ledger.upsert_root(&root)?;
-            if let Some(pid) = root_pid
-                && let Some(start_time) = shared::get_pid_start_time(pid)
-            {
-                let _ = ledger.set_root_pid_start_time(&session_id, start_time);
+            if prefix_dir != root.prefix_dir {
+                root.prefix_dir = prefix_dir;
+                ledger.upsert_root(&root)?;
             }
         }
         HookEvent::PreToolUse => {
@@ -1483,30 +1508,7 @@ async fn handle_hook_inner(
                 .or_else(|| std::env::current_dir().ok())
                 .unwrap_or_else(|| PathBuf::from("."));
 
-            if !ledger.touch_root(&session_id)? {
-                let detected_pid = detect_agent_ancestor_pid(agent, &input.raw);
-                let _ = shared::ensure_session_dirs(&cfg.sessions_dir(), &session_id, false)?;
-                let now = now_unix_secs();
-                let root = GcRoot {
-                    id: session_id.clone(),
-                    kind: RootKind::Session,
-                    agent_type: Some(agent.as_str().to_string()),
-                    root_pid: detected_pid,
-                    repo_root: shared::find_git_toplevel(&cwd),
-                    worktree_path: None,
-                    prefix_dir: None,
-                    status: RootStatus::Active,
-                    created_at: now,
-                    last_seen_at: now,
-                    ended_at: None,
-                };
-                ledger.upsert_root(&root)?;
-                if let Some(pid) = detected_pid
-                    && let Some(start_time) = shared::get_pid_start_time(pid)
-                {
-                    let _ = ledger.set_root_pid_start_time(&session_id, start_time);
-                }
-            }
+            touch_or_activate_hook_root(&ledger, cfg, agent, &session_id, &cwd, &input.raw)?;
 
             let root = ledger.get_root(&session_id)?;
             let scope = build_hook_scope(&session_id, &cwd, root.as_ref());
@@ -1536,7 +1538,12 @@ async fn handle_hook_inner(
         }
         HookEvent::PostToolUse => {
             let ledger = Ledger::open(db_path)?;
-            let _ = ledger.touch_root(&session_id)?;
+            let cwd = input
+                .cwd
+                .clone()
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("."));
+            let _ = touch_or_activate_hook_root(&ledger, cfg, agent, &session_id, &cwd, &input.raw);
 
             let snapshots_dir = cfg.snapshots_dir();
             let Some((snap_path, record)) = find_matching_hook_snapshot(
@@ -1554,11 +1561,6 @@ async fn handle_hook_inner(
             let _ = std::fs::remove_file(&snap_path);
             let _ = record_install_window_post(&snapshots_dir, &session_id, record.created_at, now);
 
-            let cwd = input
-                .cwd
-                .clone()
-                .or_else(|| std::env::current_dir().ok())
-                .unwrap_or_else(|| PathBuf::from("."));
             let root = ledger.get_root(&session_id)?;
             let mut scope = build_hook_scope(&session_id, &cwd, root.as_ref());
             if scope.prefix_dir.is_none()
@@ -1591,7 +1593,19 @@ async fn handle_hook_inner(
                 let _ = ledger.sync_discovered(&findings)?;
             }
         }
-        HookEvent::Stop | HookEvent::SessionEnd => {
+        HookEvent::Stop => {
+            // `Stop` fires at the end of each assistant turn while the interactive or
+            // `stream-json` agent session remains open waiting for the next prompt.
+            // Refresh the session heartbeat without marking it `Ended`.
+            let ledger = Ledger::open(db_path)?;
+            let cwd = input
+                .cwd
+                .clone()
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| PathBuf::from("."));
+            let _ = touch_or_activate_hook_root(&ledger, cfg, agent, &session_id, &cwd, &input.raw);
+        }
+        HookEvent::SessionEnd => {
             let ledger = Ledger::open(db_path)?;
             let _ = ledger.mark_root_status(&session_id, RootStatus::Ended)?;
         }
@@ -1600,11 +1614,126 @@ async fn handle_hook_inner(
     Ok(())
 }
 
+fn touch_or_activate_hook_root(
+    ledger: &Ledger,
+    cfg: &ZerosideConfig,
+    agent: AgentKind,
+    session_id: &str,
+    cwd: &Path,
+    raw_payload: &serde_json::Value,
+) -> Result<()> {
+    let existing = ledger.get_root(session_id)?;
+    let existing_start = ledger.get_root_pid_start_time(session_id).ok().flatten();
+    let live_existing_pid = existing.as_ref().and_then(|r| {
+        if r.status == RootStatus::Active {
+            r.root_pid
+                .filter(|&pid| shared::is_pid_alive_with_start(pid, existing_start))
+        } else {
+            None
+        }
+    });
+    let cwd_enclosing_wt = zeroside_providers::worktree::find_enclosing_agent_worktree_root(cwd);
+
+    if let Some(ref root) = existing
+        && root.status == RootStatus::Active
+        && live_existing_pid.is_some()
+        && root
+            .repo_root
+            .as_ref()
+            .is_some_and(|repo| !repo.join(".git").is_file())
+        && match (&cwd_enclosing_wt, &root.worktree_path) {
+            (None, _) => true,
+            (Some(cur_wt), Some(rec_wt)) => {
+                shared::canonicalize_lossy(cur_wt) == shared::canonicalize_lossy(rec_wt)
+            }
+            (Some(_), None) => false,
+        }
+    {
+        let _ = ledger.touch_root(session_id)?;
+        let expected_tmp = cfg
+            .sessions_dir()
+            .join(shared::sanitize_filename_part(session_id))
+            .join("tmp");
+        if !expected_tmp.is_dir() {
+            let _ = shared::ensure_session_dirs(
+                &cfg.sessions_dir(),
+                session_id,
+                root.prefix_dir.is_some(),
+            );
+        }
+        return Ok(());
+    }
+
+    let detected_pid = detect_agent_ancestor_pid(agent, raw_payload);
+    let root_pid = detected_pid.or(live_existing_pid);
+    let (det_repo, det_wt) = shared::resolve_git_context(cwd);
+
+    let repo_root = det_repo.or_else(|| existing.as_ref().and_then(|r| r.repo_root.clone()));
+    let worktree_path = det_wt.or_else(|| {
+        existing
+            .as_ref()
+            .and_then(shared::extract_worktree_from_root)
+    });
+    let same_active_instance = existing.as_ref().is_some_and(|r| {
+        r.status == RootStatus::Active
+            && match r.root_pid {
+                Some(_) => {
+                    live_existing_pid.is_some()
+                        && (detected_pid.is_none() || detected_pid == live_existing_pid)
+                }
+                None => true,
+            }
+    });
+    let prefix_dir =
+        detect_active_wrap_prefix(ledger, session_id, existing.as_ref()).or_else(|| {
+            if same_active_instance {
+                existing.as_ref().and_then(|r| r.prefix_dir.clone())
+            } else {
+                existing
+                    .as_ref()
+                    .and_then(|r| r.prefix_dir.clone())
+                    .filter(|p| env_points_into_prefix(p))
+            }
+        });
+    let has_existing_prefix = prefix_dir.is_some();
+
+    let now = now_unix_secs();
+    let updated = GcRoot {
+        id: session_id.to_string(),
+        kind: RootKind::Session,
+        agent_type: Some(agent.as_str().to_string()),
+        root_pid,
+        repo_root,
+        worktree_path,
+        prefix_dir,
+        status: RootStatus::Active,
+        created_at: existing.as_ref().map(|r| r.created_at).unwrap_or(now),
+        last_seen_at: now,
+        ended_at: None,
+    };
+    ledger.upsert_root(&updated)?;
+    if let Some(pid) = root_pid
+        && let Some(start_time) = shared::get_pid_start_time(pid)
+    {
+        let _ = ledger.set_root_pid_start_time(session_id, start_time);
+    }
+    let _ = shared::ensure_session_dirs(&cfg.sessions_dir(), session_id, has_existing_prefix)?;
+    Ok(())
+}
+
 fn build_hook_scope(session_id: &str, cwd: &Path, root: Option<&GcRoot>) -> Scope {
+    let (fallback_repo, fallback_wt) = if root.is_none() {
+        shared::resolve_git_context(cwd)
+    } else {
+        (None, None)
+    };
     let repo_root = root
         .and_then(|r| r.repo_root.clone())
+        .or(fallback_repo)
         .or_else(|| shared::find_git_toplevel(cwd));
-    let worktree_path = root.and_then(|r| r.worktree_path.clone());
+    let worktree_path = root
+        .and_then(shared::extract_worktree_from_root)
+        .or(fallback_wt);
     let prefix_dir = root.and_then(|r| r.prefix_dir.clone());
 
     let mut env = BTreeMap::new();
